@@ -9,7 +9,42 @@ import Heart3DViewer from "./Heart3DViewer";
 import "./App.css";
 import "./digitalHeartTheme.css";
 
-const API_BASE = "https://digital-3d-heart-modelling.onrender.com";
+export const DEFAULT_TUNNEL_URL = "https://laundry-authority-phillips-ellis.trycloudflare.com";
+export const DEFAULT_LOCAL_URL = "http://127.0.0.1:8000";
+export const DEFAULT_RENDER_URL = "https://digital-3d-heart-modelling.onrender.com";
+
+export function getInitialApiBase() {
+  if (typeof window !== "undefined") {
+    const params = new URLSearchParams(window.location.search);
+    const queryApi = params.get("api");
+    if (queryApi) {
+      const clean = queryApi.replace(/\/+$/, "");
+      try {
+        localStorage.setItem("heart_api_base", clean);
+      } catch (e) {}
+      return clean;
+    }
+    try {
+      const stored = localStorage.getItem("heart_api_base");
+      if (stored) {
+        return stored.replace(/\/+$/, "");
+      }
+    } catch (e) {}
+
+    const isLocal =
+      window.location.hostname === "localhost" ||
+      window.location.hostname === "127.0.0.1";
+    if (isLocal) {
+      return DEFAULT_LOCAL_URL;
+    }
+  }
+
+  if (import.meta.env?.VITE_API_BASE) {
+    return import.meta.env.VITE_API_BASE.replace(/\/+$/, "");
+  }
+
+  return DEFAULT_TUNNEL_URL;
+}
 
 const STRUCTURE_NAMES = [
   "Left Ventricle",
@@ -41,7 +76,7 @@ function getFileNameFromPath(path) {
   return normalized.split("/").pop();
 }
 
-function getModelUrl(patientId, model) {
+function getModelUrl(patientId, model, base = DEFAULT_TUNNEL_URL) {
   if (!model) return "";
 
   if (typeof model === "string") {
@@ -49,7 +84,7 @@ function getModelUrl(patientId, model) {
 
     if (!filename) return "";
 
-    return `${API_BASE}/models/${encodeURIComponent(
+    return `${base}/models/${encodeURIComponent(
       patientId
     )}/${encodeURIComponent(filename)}`;
   }
@@ -57,13 +92,13 @@ function getModelUrl(patientId, model) {
   if (model.url) {
     return model.url.startsWith("http")
       ? model.url
-      : `${API_BASE}${model.url}`;
+      : `${base}${model.url}`;
   }
 
   if (model.file_url) {
     return model.file_url.startsWith("http")
       ? model.file_url
-      : `${API_BASE}${model.file_url}`;
+      : `${base}${model.file_url}`;
   }
 
   if (model.path) {
@@ -71,13 +106,13 @@ function getModelUrl(patientId, model) {
 
     if (!filename) return "";
 
-    return `${API_BASE}/models/${encodeURIComponent(
+    return `${base}/models/${encodeURIComponent(
       patientId
     )}/${encodeURIComponent(filename)}`;
   }
 
   if (model.filename) {
-    return `${API_BASE}/models/${encodeURIComponent(
+    return `${base}/models/${encodeURIComponent(
       patientId
     )}/${encodeURIComponent(model.filename)}`;
   }
@@ -284,10 +319,17 @@ export default function App() {
   // STATE
   // ---------------------------------------------------------
 
+  const [apiBase, setApiBase] = useState(getInitialApiBase);
+  const [backendStatus, setBackendStatus] = useState("checking");
+  const [patientsList, setPatientsList] = useState([]);
+  const [selectedPatientId, setSelectedPatientId] = useState("pat17");
+  const [showServerModal, setShowServerModal] = useState(false);
+  const [customServerUrl, setCustomServerUrl] = useState("");
+
   const [
     inputType,
     setInputType,
-  ] = useState("volume");
+  ] = useState("dataset");
 
   const [
     selectedFiles,
@@ -310,6 +352,56 @@ export default function App() {
   ] = useState(null);
 
   // ---------------------------------------------------------
+  // BACKEND HEALTH & DATASET DISCOVERY
+  // ---------------------------------------------------------
+
+  useEffect(() => {
+    let isCurrent = true;
+    setBackendStatus("checking");
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 6000);
+
+    fetch(`${apiBase}/health`, { signal: controller.signal })
+      .then((res) => {
+        if (!res.ok) throw new Error("Health check failed");
+        return res.json();
+      })
+      .then(() => {
+        if (isCurrent) setBackendStatus("connected");
+        return fetch(`${apiBase}/patients`, { signal: controller.signal });
+      })
+      .then((res) => (res && res.ok ? res.json() : null))
+      .then((data) => {
+        if (isCurrent && data?.patients) {
+          setPatientsList(data.patients);
+          if (data.patients.length > 0) {
+            setSelectedPatientId((prev) => {
+              if (prev && data.patients.includes(prev)) return prev;
+              const first =
+                typeof data.patients[0] === "string"
+                  ? data.patients[0]
+                  : data.patients[0]?.patient_id;
+              return first || "pat17";
+            });
+          }
+        }
+      })
+      .catch((err) => {
+        console.warn("Backend connection check failed for", apiBase, err);
+        if (isCurrent) setBackendStatus("offline");
+      })
+      .finally(() => {
+        clearTimeout(timeoutId);
+      });
+
+    return () => {
+      isCurrent = false;
+      controller.abort();
+    };
+  }, [apiBase]);
+
+  // ---------------------------------------------------------
   // FILE SELECTION
   // ---------------------------------------------------------
 
@@ -330,6 +422,53 @@ export default function App() {
   // ---------------------------------------------------------
 
   const handleAnalyze = async () => {
+    // 1. DATASET PATIENT
+    if (inputType === "dataset") {
+      if (!selectedPatientId) {
+        setError("Please select a patient from the dataset.");
+        return;
+      }
+
+      setLoading(true);
+      setError("");
+      setResult(null);
+
+      try {
+        const response = await fetch(`${apiBase}/analyze-patient`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            patient_id: selectedPatientId,
+          }),
+        });
+
+        if (!response.ok) {
+          const text = await response.text();
+          throw new Error(
+            text || `Backend error: ${response.status}`
+          );
+        }
+
+        const data = await response.json();
+        setResult(data);
+      } catch (err) {
+        console.error(err);
+        if (err.message === "Failed to fetch") {
+          setError(
+            `Failed to connect to backend at ${apiBase}. Click the backend connection badge in the top right to verify or configure the server.`
+          );
+        } else {
+          setError(err.message || "Patient analysis failed.");
+        }
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+
+    // 2. UPLOADED VOLUME OR SLICES
     if (selectedFiles.length === 0) {
       setError(
         inputType === "volume"
@@ -355,7 +494,7 @@ export default function App() {
 
         const response =
           await fetch(
-            `${API_BASE}/analyze`,
+            `${apiBase}/analyze`,
             {
               method: "POST",
               body: formData,
@@ -388,7 +527,7 @@ export default function App() {
 
         const response =
           await fetch(
-            `${API_BASE}/analyze-images`,
+            `${apiBase}/analyze-images`,
             {
               method: "POST",
               body: formData,
@@ -418,7 +557,7 @@ export default function App() {
         "Failed to fetch"
       ) {
         setError(
-          "Failed to connect to the backend. Make sure the FastAPI server is running at https://digital-3d-heart-modelling.onrender.com."
+          `Failed to connect to the backend at ${apiBase}. Ensure the FastAPI backend is running or click the backend badge in the top right to configure the connection.`
         );
       } else {
         setError(
@@ -728,7 +867,7 @@ export default function App() {
             filename;
 
           const stlUrl =
-            `${API_BASE}/models/${encodeURIComponent(
+            `${apiBase}/models/${encodeURIComponent(
               patientId
             )}/${encodeURIComponent(
               stlFilename
@@ -758,6 +897,7 @@ export default function App() {
     }, [
       reconstruction,
       patientId,
+      apiBase,
     ]);
 
   // ---------------------------------------------------------
@@ -802,20 +942,31 @@ export default function App() {
 
         </div>
 
-        <div className="backend-status">
-
-          <span className="status-dot" />
+        <div
+          className="backend-status"
+          onClick={() => setShowServerModal(true)}
+          style={{ cursor: "pointer", transition: "transform .15s" }}
+          title="Click to view or change backend server"
+        >
+          <span
+            className={`status-dot ${
+              backendStatus === "connected"
+                ? "status-online"
+                : backendStatus === "checking"
+                ? "status-checking"
+                : "status-offline"
+            }`}
+          />
 
           <div>
             <span>
-              Backend
+              Backend: {backendStatus === "connected" ? "Online" : backendStatus === "checking" ? "Connecting" : "Offline"}
             </span>
 
-            <strong>
-              Connected
+            <strong style={{ fontSize: "11px", letterSpacing: "0.2px" }}>
+              {apiBase.replace(/^https?:\/\//, "").split("/")[0]} ⚙️
             </strong>
           </div>
-
         </div>
 
       </header>
@@ -881,13 +1032,32 @@ export default function App() {
 
             <button
               className={
+                inputType === "dataset"
+                  ? "active"
+                  : ""
+              }
+              onClick={() => {
+                setInputType("dataset");
+                setError("");
+              }}
+            >
+              Preloaded HVSMR Dataset
+
+              <span>
+                {patientsList.length > 0 ? `${patientsList.length} Cohort Scans` : "60 Patient Scans"}
+              </span>
+            </button>
+
+            <button
+              className={
                 inputType === "volume"
                   ? "active"
                   : ""
               }
-              onClick={() =>
-                setInputType("volume")
-              }
+              onClick={() => {
+                setInputType("volume");
+                setError("");
+              }}
             >
               3D MRI Volume
 
@@ -902,9 +1072,10 @@ export default function App() {
                   ? "active"
                   : ""
               }
-              onClick={() =>
-                setInputType("slices")
-              }
+              onClick={() => {
+                setInputType("slices");
+                setError("");
+              }}
             >
               Individual MRI Slices
 
@@ -915,46 +1086,158 @@ export default function App() {
 
           </div>
 
-          <label className="upload-box">
+          {inputType === "dataset" ? (
+            <div
+              className="dataset-picker-box"
+              style={{
+                position: "relative",
+                zIndex: 2,
+                background: "linear-gradient(180deg, rgba(255,255,255,0.95), rgba(246,249,255,0.85))",
+                border: "2px solid rgba(99, 91, 255, 0.22)",
+                borderRadius: "24px",
+                padding: "32px 24px",
+                boxShadow: "0 14px 34px rgba(31, 41, 75, 0.07)",
+                textAlign: "center",
+              }}
+            >
+              <div
+                style={{
+                  width: "52px",
+                  height: "52px",
+                  borderRadius: "16px",
+                  background: "linear-gradient(135deg, rgba(99, 91, 255, 0.15), rgba(236, 72, 153, 0.15))",
+                  color: "var(--primary)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  margin: "0 auto 14px",
+                  fontSize: "26px",
+                }}
+              >
+                🫀
+              </div>
 
-            <input
-              type="file"
-              accept={
-                inputType ===
-                "volume"
-                  ? ".nii,.nii.gz"
-                  : "image/*"
-              }
-              multiple={
-                inputType ===
-                "slices"
-              }
-              onChange={
-                handleFileChange
-              }
-            />
+              <h3 style={{ fontSize: "20px", margin: "0 0 6px", color: "var(--ink)" }}>
+                Select Preloaded HVSMR Cardiac Scan
+              </h3>
 
-            <div className="upload-icon">
-              +
+              <p style={{ color: "var(--muted)", maxWidth: "580px", margin: "0 auto 20px", fontSize: "14px", lineHeight: "1.5" }}>
+                All 60 whole-heart cardiac MRI volumes from the HVSMR 2016 dataset are connected directly to your local backend. Select any scan below to run 3D reconstruction and morphological analysis.
+              </p>
+
+              <div style={{ maxWidth: "460px", margin: "0 auto 16px", textAlign: "left" }}>
+                <label style={{ display: "block", fontSize: "12px", fontWeight: "600", color: "var(--ink-soft)", marginBottom: "6px" }}>
+                  Selected Patient ({patientsList.length || 60} scans detected in dataset):
+                </label>
+                <select
+                  value={selectedPatientId}
+                  onChange={(e) => {
+                    setSelectedPatientId(e.target.value);
+                    setError("");
+                    setResult(null);
+                  }}
+                  style={{
+                    width: "100%",
+                    padding: "12px 16px",
+                    borderRadius: "14px",
+                    border: "1px solid rgba(99, 91, 255, 0.35)",
+                    fontSize: "15px",
+                    fontWeight: "600",
+                    color: "var(--ink)",
+                    background: "#ffffff",
+                    outline: "none",
+                    boxShadow: "0 4px 12px rgba(99, 91, 255, 0.08)",
+                    cursor: "pointer",
+                  }}
+                >
+                  {patientsList.length > 0 ? (
+                    patientsList.map((p) => {
+                      const id = typeof p === "string" ? p : p.patient_id;
+                      return (
+                        <option key={id} value={id}>
+                          {id.toUpperCase()} — HVSMR Cardiac MRI Scan
+                        </option>
+                      );
+                    })
+                  ) : (
+                    Array.from({ length: 60 }, (_, i) => `pat${i}`).map((id) => (
+                      <option key={id} value={id}>
+                        {id.toUpperCase()} — HVSMR Cardiac MRI Scan
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+
+              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", alignItems: "center", gap: "8px", maxWidth: "600px", margin: "0 auto" }}>
+                <span style={{ fontSize: "12px", color: "var(--muted)" }}>Quick picks:</span>
+                {["pat17", "pat0", "pat7", "pat9", "pat15", "pat20", "pat35"].map((pid) => (
+                  <button
+                    key={pid}
+                    type="button"
+                    onClick={() => {
+                      setSelectedPatientId(pid);
+                      setError("");
+                      setResult(null);
+                    }}
+                    style={{
+                      padding: "4px 12px",
+                      borderRadius: "10px",
+                      fontSize: "12px",
+                      fontWeight: selectedPatientId === pid ? "700" : "500",
+                      border: selectedPatientId === pid ? "1px solid var(--primary)" : "1px solid rgba(0,0,0,0.1)",
+                      background: selectedPatientId === pid ? "rgba(99, 91, 255, 0.14)" : "rgba(255,255,255,0.8)",
+                      color: selectedPatientId === pid ? "var(--primary-dark)" : "var(--ink-soft)",
+                      cursor: "pointer",
+                    }}
+                  >
+                    {pid.toUpperCase()}
+                  </button>
+                ))}
+              </div>
             </div>
+          ) : (
+            <label className="upload-box">
 
-            <h3>
-              {inputType ===
-              "volume"
-                ? "Select MRI Volume"
-                : "Select MRI Slices"}
-            </h3>
+              <input
+                type="file"
+                accept={
+                  inputType ===
+                  "volume"
+                    ? ".nii,.nii.gz"
+                    : "image/*"
+                }
+                multiple={
+                  inputType ===
+                  "slices"
+                }
+                onChange={
+                  handleFileChange
+                }
+              />
 
-            <p>
-              {inputType ===
-              "volume"
-                ? "Choose a .nii or .nii.gz cardiac MRI volume"
-                : "Choose individual cardiac MRI image slices"}
-            </p>
+              <div className="upload-icon">
+                +
+              </div>
 
-          </label>
+              <h3>
+                {inputType ===
+                "volume"
+                  ? "Select MRI Volume"
+                  : "Select MRI Slices"}
+              </h3>
 
-          {selectedFiles.length >
+              <p>
+                {inputType ===
+                "volume"
+                  ? "Choose a .nii or .nii.gz cardiac MRI volume"
+                  : "Choose individual cardiac MRI image slices"}
+              </p>
+
+            </label>
+          )}
+
+          {inputType !== "dataset" && selectedFiles.length >
             0 && (
 
             <div className="selected-files">
@@ -995,8 +1278,8 @@ export default function App() {
             disabled={loading}
           >
             {loading
-              ? "Analyzing MRI..."
-              : "Analyze MRI"}
+              ? (inputType === "dataset" ? `Analyzing ${selectedPatientId.toUpperCase()}...` : "Analyzing MRI...")
+              : (inputType === "dataset" ? `Analyze ${selectedPatientId ? selectedPatientId.toUpperCase() : "Patient"}` : "Analyze MRI")}
           </button>
 
         </section>
@@ -1790,6 +2073,9 @@ export default function App() {
                 reconstruction={
                   reconstruction
                 }
+                backendUrl={
+                  apiBase
+                }
               />
 
             </section>
@@ -1799,6 +2085,275 @@ export default function App() {
         )}
 
       </main>
+
+      {/* =====================================================
+          SERVER CONFIGURATION MODAL
+      ===================================================== */}
+      {showServerModal && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            backgroundColor: "rgba(16, 24, 40, 0.65)",
+            backdropFilter: "blur(6px)",
+            zIndex: 99999,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: "20px",
+          }}
+          onClick={() => setShowServerModal(false)}
+        >
+          <div
+            style={{
+              background: "#ffffff",
+              borderRadius: "24px",
+              padding: "32px",
+              maxWidth: "520px",
+              width: "100%",
+              boxShadow: "0 25px 60px rgba(0,0,0,0.25)",
+              border: "1px solid rgba(99,91,255,0.18)",
+              position: "relative",
+              textAlign: "left",
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "flex-start",
+                marginBottom: "16px",
+              }}
+            >
+              <div>
+                <h2 style={{ margin: "0 0 6px", fontSize: "20px", color: "var(--ink)" }}>
+                  Backend Connection Settings
+                </h2>
+                <p style={{ margin: 0, fontSize: "13px", color: "var(--muted)" }}>
+                  Configure which Python FastAPI server this frontend connects to.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowServerModal(false)}
+                style={{
+                  border: "none",
+                  background: "rgba(0,0,0,0.06)",
+                  borderRadius: "50%",
+                  width: "32px",
+                  height: "32px",
+                  cursor: "pointer",
+                  fontSize: "18px",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  color: "var(--ink-soft)",
+                }}
+              >
+                ×
+              </button>
+            </div>
+
+            <div style={{ marginBottom: "20px" }}>
+              <label style={{ display: "block", fontSize: "12px", fontWeight: 600, color: "var(--ink-soft)", marginBottom: "8px" }}>
+                Current Backend URL:
+              </label>
+
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "10px",
+                  padding: "10px 14px",
+                  borderRadius: "12px",
+                  background: "#f8faff",
+                  border: "1px solid rgba(99,91,255,0.2)",
+                  fontSize: "13px",
+                  wordBreak: "break-all",
+                }}
+              >
+                <span
+                  className={`status-dot ${
+                    backendStatus === "connected"
+                      ? "status-online"
+                      : backendStatus === "checking"
+                      ? "status-checking"
+                      : "status-offline"
+                  }`}
+                />
+
+                <strong style={{ color: "var(--ink)", flex: 1 }}>{apiBase}</strong>
+
+                <span
+                  style={{
+                    fontSize: "11px",
+                    padding: "2px 8px",
+                    borderRadius: "6px",
+                    fontWeight: 700,
+                    background: backendStatus === "connected" ? "#ecfdf5" : "#fef2f2",
+                    color: backendStatus === "connected" ? "#047857" : "#b91c1c",
+                  }}
+                >
+                  {backendStatus.toUpperCase()}
+                </span>
+              </div>
+            </div>
+
+            <div style={{ marginBottom: "20px" }}>
+              <label style={{ display: "block", fontSize: "12px", fontWeight: 600, color: "var(--ink-soft)", marginBottom: "10px" }}>
+                Select Server:
+              </label>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setApiBase(DEFAULT_TUNNEL_URL);
+                    try {
+                      localStorage.setItem("heart_api_base", DEFAULT_TUNNEL_URL);
+                    } catch (e) {}
+                    setShowServerModal(false);
+                  }}
+                  style={{
+                    padding: "12px 14px",
+                    textAlign: "left",
+                    borderRadius: "14px",
+                    border: apiBase === DEFAULT_TUNNEL_URL ? "2px solid var(--primary)" : "1px solid #e4e7ec",
+                    background: apiBase === DEFAULT_TUNNEL_URL ? "rgba(99,91,255,0.06)" : "#ffffff",
+                    cursor: "pointer",
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <strong style={{ fontSize: "13px", color: "var(--ink)" }}>Cloudflare Live Tunnel (Recommended for Vercel)</strong>
+                    <span style={{ fontSize: "10px", background: "#dbeafe", color: "#1d4ed8", padding: "2px 6px", borderRadius: "4px", fontWeight: 600 }}>LIVE HTTPS</span>
+                  </div>
+                  <div style={{ fontSize: "12px", color: "var(--muted)", marginTop: "4px" }}>{DEFAULT_TUNNEL_URL}</div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setApiBase(DEFAULT_LOCAL_URL);
+                    try {
+                      localStorage.setItem("heart_api_base", DEFAULT_LOCAL_URL);
+                    } catch (e) {}
+                    setShowServerModal(false);
+                  }}
+                  style={{
+                    padding: "12px 14px",
+                    textAlign: "left",
+                    borderRadius: "14px",
+                    border: apiBase === DEFAULT_LOCAL_URL ? "2px solid var(--primary)" : "1px solid #e4e7ec",
+                    background: apiBase === DEFAULT_LOCAL_URL ? "rgba(99,91,255,0.06)" : "#ffffff",
+                    cursor: "pointer",
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <strong style={{ fontSize: "13px", color: "var(--ink)" }}>Localhost Python Backend</strong>
+                    <span style={{ fontSize: "10px", background: "#f3f4f6", color: "#374151", padding: "2px 6px", borderRadius: "4px", fontWeight: 600 }}>PORT 8000</span>
+                  </div>
+                  <div style={{ fontSize: "12px", color: "var(--muted)", marginTop: "4px" }}>{DEFAULT_LOCAL_URL}</div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setApiBase(DEFAULT_RENDER_URL);
+                    try {
+                      localStorage.setItem("heart_api_base", DEFAULT_RENDER_URL);
+                    } catch (e) {}
+                    setShowServerModal(false);
+                  }}
+                  style={{
+                    padding: "12px 14px",
+                    textAlign: "left",
+                    borderRadius: "14px",
+                    border: apiBase === DEFAULT_RENDER_URL ? "2px solid var(--primary)" : "1px solid #e4e7ec",
+                    background: apiBase === DEFAULT_RENDER_URL ? "rgba(99,91,255,0.06)" : "#ffffff",
+                    cursor: "pointer",
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <strong style={{ fontSize: "13px", color: "var(--ink)" }}>Original Render Deployment</strong>
+                    <span style={{ fontSize: "10px", background: "#fef3c7", color: "#92400e", padding: "2px 6px", borderRadius: "4px", fontWeight: 600 }}>RENDER</span>
+                  </div>
+                  <div style={{ fontSize: "12px", color: "var(--muted)", marginTop: "4px" }}>{DEFAULT_RENDER_URL}</div>
+                </button>
+              </div>
+            </div>
+
+            <div style={{ marginBottom: "20px" }}>
+              <label style={{ display: "block", fontSize: "12px", fontWeight: 600, color: "var(--ink-soft)", marginBottom: "6px" }}>
+                Or Enter Custom Backend URL:
+              </label>
+
+              <div style={{ display: "flex", gap: "8px" }}>
+                <input
+                  type="url"
+                  placeholder="https://your-custom-backend.com"
+                  value={customServerUrl}
+                  onChange={(e) => setCustomServerUrl(e.target.value)}
+                  style={{
+                    flex: 1,
+                    padding: "10px 14px",
+                    borderRadius: "12px",
+                    border: "1px solid #d0d5dd",
+                    fontSize: "13px",
+                  }}
+                />
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (customServerUrl.trim()) {
+                      const clean = customServerUrl.trim().replace(/\/+$/, "");
+                      setApiBase(clean);
+                      try {
+                        localStorage.setItem("heart_api_base", clean);
+                      } catch (e) {}
+                      setCustomServerUrl("");
+                      setShowServerModal(false);
+                    }
+                  }}
+                  style={{
+                    padding: "10px 18px",
+                    borderRadius: "12px",
+                    background: "var(--primary)",
+                    color: "#ffffff",
+                    border: "none",
+                    fontWeight: 600,
+                    fontSize: "13px",
+                    cursor: "pointer",
+                  }}
+                >
+                  Connect
+                </button>
+              </div>
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                onClick={() => setShowServerModal(false)}
+                style={{
+                  padding: "8px 18px",
+                  borderRadius: "10px",
+                  background: "#f3f4f6",
+                  border: "none",
+                  color: "var(--ink-soft)",
+                  fontSize: "13px",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* =====================================================
           FOOTER

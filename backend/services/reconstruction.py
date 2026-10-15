@@ -717,13 +717,13 @@ def reconstruct_3d(
 
     for item in individual_models:
         print(
-            f"  ✓ {item['name']:<22} "
+            f"  [OK] {item['name']:<22} "
             f"{item['vertices']:>7} vertices | "
             f"{item['faces']:>7} faces"
         )
 
     if combined_model["stl"]:
-        print("✓ Combined heart generated")
+        print("[OK] Combined heart generated")
 
     print("=" * 70)
 

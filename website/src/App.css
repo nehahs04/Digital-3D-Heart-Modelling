@@ -160,6 +160,23 @@ main {
   box-shadow:
     0 0 0 5px rgba(18,183,106,.10),
     0 0 15px rgba(18,183,106,.38);
+  transition: all .2s ease;
+}
+
+.status-dot.status-checking,
+.status-dot.checking {
+  background: var(--orange);
+  box-shadow:
+    0 0 0 5px rgba(247,144,9,.10),
+    0 0 15px rgba(247,144,9,.38);
+}
+
+.status-dot.status-offline,
+.status-dot.offline {
+  background: var(--red);
+  box-shadow:
+    0 0 0 5px rgba(239,68,68,.10),
+    0 0 15px rgba(239,68,68,.38);
 }
 
 .backend-status span {
@@ -254,7 +271,7 @@ main {
   position: relative;
   z-index: 2;
   display: grid;
-  grid-template-columns: repeat(2, minmax(210px, 300px));
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
   gap: 12px;
   margin-bottom: 24px;
 }
@@ -1106,8 +1123,8 @@ tr:last-child td {
 }
 
 .input-tabs {
-  grid-template-columns: repeat(2, minmax(260px, 1fr));
-  max-width: 760px;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  max-width: 900px;
   gap: 16px;
   margin-bottom: 28px;
 }

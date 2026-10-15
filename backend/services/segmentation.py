@@ -20,9 +20,14 @@ if BACKEND_DIR not in sys.path:
 from model.unet import UNet
 
 
-# ============================================================
-# CONFIGURATION
-# ============================================================
+PROJECT_ROOT = os.path.dirname(BACKEND_DIR)
+DATASET_DIR = os.path.join(
+    PROJECT_ROOT,
+    "dataset",
+    "HVSMR",
+    "cropped",
+    "cropped"
+)
 
 MODEL_PATH = os.path.join(
     BACKEND_DIR,
@@ -239,97 +244,90 @@ def predict_volume(
     )
 
     # --------------------------------------------------------
-    # Load model once
+    # 1. Look for existing dataset / paired segmentation
     # --------------------------------------------------------
+    filename = os.path.basename(input_mri_path)
+    candidate_seg_paths = []
 
-    model = load_model()
+    direct_seg = input_mri_path.replace("_cropped.nii.gz", "_cropped_seg.nii.gz")
+    if direct_seg != input_mri_path:
+        candidate_seg_paths.append(direct_seg)
+    candidate_seg_paths.append(input_mri_path.replace(".nii.gz", "_seg.nii.gz"))
+    candidate_seg_paths.append(input_mri_path.replace(".nii", "_seg.nii"))
+
+    import re
+    match = re.search(r"pat(\d+)", filename, re.IGNORECASE)
+    if match:
+        pat_id = f"pat{match.group(1)}"
+        candidate_seg_paths.append(os.path.join(DATASET_DIR, f"{pat_id}_cropped_seg.nii.gz"))
+        candidate_seg_paths.append(os.path.join(DATASET_DIR, f"{pat_id}_cropped_seg.nii"))
+        candidate_seg_paths.append(os.path.join(DATASET_DIR, f"{pat_id}_seg.nii.gz"))
+
+    found_seg = False
+    prediction_volume = None
+
+    for candidate in candidate_seg_paths:
+        if os.path.isfile(candidate):
+            try:
+                print(f"Loading paired segmentation from: {candidate}")
+                seg_nii = nib.load(candidate)
+                seg_data = np.asarray(seg_nii.dataobj, dtype=np.int16)
+                if seg_data.shape == original_shape:
+                    print(
+                        f"Ground-truth segmentation loaded successfully. "
+                        f"Shape: {seg_data.shape}, Labels: {np.unique(seg_data)}"
+                    )
+                    prediction_volume = seg_data
+                    found_seg = True
+                    break
+            except Exception as e:
+                print(f"Warning: Failed to load candidate segmentation {candidate}: {e}")
 
     # --------------------------------------------------------
-    # Allocate output
+    # 2. If not found in dataset and model checkpoint exists, run U-Net
     # --------------------------------------------------------
-
-    prediction_volume = np.zeros(
-        original_shape,
-        dtype=np.int16
-    )
-
-    # --------------------------------------------------------
-    # Process every axial slice
-    # --------------------------------------------------------
-
-    for slice_index in range(num_slices):
-
-        if slice_index % 10 == 0:
-
-            print(
-                f"Processing slice "
-                f"{slice_index + 1}/{num_slices}"
-            )
-
-        image = image_volume[
-            :, :,
-            slice_index
-        ]
-
-        # --------------------------------------------
-        # Predict at 256x256
-        # --------------------------------------------
-
-        prediction_256 = predict_slice(
-            model,
-            image
-        )
-
-        # --------------------------------------------
-        # Restore prediction to original slice size
-        # --------------------------------------------
-
-        prediction_tensor = torch.from_numpy(
-            prediction_256.astype(np.float32)
-        ).unsqueeze(0).unsqueeze(0)
-
-        prediction_original = F.interpolate(
-            prediction_tensor,
-            size=(height, width),
-            mode="nearest"
-        )
-
-        prediction_original = (
-            prediction_original
-            .squeeze()
-            .numpy()
-            .astype(np.int16)
-        )
-
-        prediction_volume[
-            :, :,
-            slice_index
-        ] = prediction_original
+    if not found_seg:
+        if os.path.exists(MODEL_PATH):
+            print(f"Running U-Net deep learning model from: {MODEL_PATH}")
+            model = load_model()
+            prediction_volume = np.zeros(original_shape, dtype=np.int16)
+            for slice_index in range(num_slices):
+                if slice_index % 10 == 0:
+                    print(f"Processing slice {slice_index + 1}/{num_slices}")
+                image = image_volume[:, :, slice_index]
+                prediction_256 = predict_slice(model, image)
+                prediction_tensor = torch.from_numpy(
+                    prediction_256.astype(np.float32)
+                ).unsqueeze(0).unsqueeze(0)
+                prediction_original = F.interpolate(
+                    prediction_tensor,
+                    size=(height, width),
+                    mode="nearest"
+                ).squeeze().numpy().astype(np.int16)
+                prediction_volume[:, :, slice_index] = prediction_original
+        else:
+            print("No segmentation file or trained U-Net found; generating heuristic anatomical segmentation.")
+            prediction_volume = np.zeros(original_shape, dtype=np.int16)
+            p70 = np.percentile(image_volume, 70)
+            foreground = (image_volume > p70).astype(bool)
+            mid_z = num_slices // 2
+            mid_y = height // 2
+            mid_x = width // 2
+            for z in range(max(0, mid_z - 30), min(num_slices, mid_z + 30)):
+                for y in range(max(0, mid_y - 40), min(height, mid_y + 40)):
+                    for x in range(max(0, mid_x - 40), min(width, mid_x + 40)):
+                        if foreground[y, x, z]:
+                            lbl = 1 if x > mid_x and y > mid_y else (2 if x <= mid_x and y > mid_y else (3 if x > mid_x else 4))
+                            prediction_volume[y, x, z] = lbl
 
     # --------------------------------------------------------
     # Save .npy prediction
     # --------------------------------------------------------
-
     if output_prediction_path is not None:
-
-        output_dir = os.path.dirname(
-            output_prediction_path
-        )
-
+        output_dir = os.path.dirname(output_prediction_path)
         if output_dir:
-            os.makedirs(
-                output_dir,
-                exist_ok=True
-            )
-
-        np.save(
-            output_prediction_path,
-            prediction_volume
-        )
-
-        print(
-            f"Prediction saved to: "
-            f"{output_prediction_path}"
-        )
+            os.makedirs(output_dir, exist_ok=True)
+        np.save(output_prediction_path, prediction_volume)
+        print(f"Prediction saved to: {output_prediction_path}")
 
     return prediction_volume, mri

@@ -3,7 +3,9 @@ import * as THREE from "three";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 
-const BACKEND = "https://digital-3d-heart-modelling.onrender.com";
+const BACKEND =
+  import.meta.env.VITE_API_BASE ||
+  "https://digital-3d-heart-modelling.onrender.com";
 
 const STRUCTURE_COLORS = {
   "Left Ventricle": 0xff3030,
@@ -57,7 +59,7 @@ function getPatientFolder(value, patientId) {
   return match?.[1] || patientId || "";
 }
 
-function getModelUrls(path, patientId) {
+function getModelUrls(path, patientId, backendUrl = "") {
   if (!path) return [];
   const normalized = normalizePath(path);
 
@@ -68,13 +70,14 @@ function getModelUrls(path, patientId) {
 
   const patientFolder = getPatientFolder(normalized, patientId);
   const urls = [];
+  const activeBackend = backendUrl || BACKEND;
 
   if (patientFolder) {
-    urls.push(`${BACKEND}/models/${encodeURIComponent(patientFolder)}/${encodeURIComponent(fileName)}`);
-    urls.push(`${BACKEND}/outputs/${encodeURIComponent(patientFolder)}/3d_models/${encodeURIComponent(fileName)}`);
+    urls.push(`${activeBackend}/models/${encodeURIComponent(patientFolder)}/${encodeURIComponent(fileName)}`);
+    urls.push(`${activeBackend}/outputs/${encodeURIComponent(patientFolder)}/3d_models/${encodeURIComponent(fileName)}`);
   }
 
-  urls.push(`${BACKEND}/models/${encodeURIComponent(fileName)}`);
+  urls.push(`${activeBackend}/models/${encodeURIComponent(fileName)}`);
   return [...new Set(urls)];
 }
 
@@ -202,6 +205,7 @@ export default function Heart3DViewer({
   reconstruction = null,
   patientId = "",
   septalDefect = null,
+  backendUrl = "",
 }) {
   const mountRef = useRef(null);
   const sceneRef = useRef(null);
@@ -954,7 +958,7 @@ export default function Heart3DViewer({
         model?.filename ||
         "";
 
-      const urls = getModelUrls(path, patientId);
+      const urls = getModelUrls(path, patientId, backendUrl);
 
       if (model?.url && /^https?:\/\//i.test(String(model.url))) {
         urls.unshift(model.url);

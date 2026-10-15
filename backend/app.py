@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 from typing import List
 import json
@@ -5,6 +6,14 @@ import shutil
 import uuid
 import re
 import traceback
+
+BACKEND_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = BACKEND_DIR.parent
+
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
 
 from fastapi import (
     FastAPI,
@@ -18,7 +27,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from backend.pipeline import analyze_patient
+try:
+    from backend.pipeline import analyze_patient
+except ImportError:
+    from pipeline import analyze_patient
+
+try:
+    from backend.services.image_volume import create_nifti_from_images
+except ImportError:
+    from services.image_volume import create_nifti_from_images
 
 
 # ============================================================
@@ -73,16 +90,19 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-
     allow_origins=[
         "http://localhost:5173",
         "http://127.0.0.1:5173",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+        "https://digital-3-d-heart-modelling.vercel.app",
+        "https://digital-3d-heart-modelling.onrender.com",
     ],
-
+    allow_origin_regex=r"https?://.*",
     allow_credentials=True,
-
     allow_methods=["*"],
-
     allow_headers=["*"],
 )
 
@@ -1074,28 +1094,65 @@ async def analyze_mri(
 async def analyze_images(
     files: List[UploadFile] = File(...)
 ):
-
     if not files:
-
         raise HTTPException(
             status_code=400,
-            detail=(
-                "No MRI image slices "
-                "were selected."
-            )
+            detail="No MRI image slices were selected."
         )
 
+    patient_id = f"patient_{uuid.uuid4().hex[:8]}"
+    patient_upload_dir = UPLOADS_DIR / patient_id / "slices"
+    patient_upload_dir.mkdir(parents=True, exist_ok=True)
 
-    raise HTTPException(
-        status_code=501,
-        detail=(
-            "Individual MRI slice processing "
-            "is not implemented in the current "
-            "pipeline. Please upload a 3D "
-            ".nii or .nii.gz MRI volume."
+    saved_image_paths = []
+    for file in files:
+        safe_name = Path(file.filename).name
+        dest = patient_upload_dir / safe_name
+        with dest.open("wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+        saved_image_paths.append(str(dest))
+
+    nii_path = UPLOADS_DIR / patient_id / f"{patient_id}_volume.nii.gz"
+    try:
+        create_nifti_from_images(
+            image_paths=saved_image_paths,
+            pixel_spacing_x=1.0,
+            pixel_spacing_y=1.0,
+            slice_spacing=1.0,
+            output_path=str(nii_path)
         )
-    )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to create 3D volume from image slices: {exc}"
+        )
 
+    try:
+        result = analyze_patient(
+            str(nii_path),
+            patient_id=patient_id
+        )
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=500,
+            detail=f"MRI slice analysis failed: {exc}"
+        )
+
+    result["patient_id"] = patient_id
+    generated_models = collect_patient_models(patient_id)
+    if "3d_reconstruction" not in result:
+        result["3d_reconstruction"] = {}
+    result["3d_reconstruction"]["individual_models"] = generated_models
+    result["3d_reconstruction"]["model_count"] = len(generated_models)
+
+    result["api"] = {
+        "patient_id": patient_id,
+        "result_url": f"/result/{patient_id}",
+        "segmentation_url": f"/segmentation/{patient_id}",
+        "models_url": f"/models/{patient_id}",
+    }
+    return result
 
 # ============================================================
 # GET COMPLETE RESULT
