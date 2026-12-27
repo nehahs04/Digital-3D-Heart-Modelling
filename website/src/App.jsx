@@ -31,16 +31,21 @@ export function getInitialApiBase() {
       }
     } catch (e) {}
 
-    const isLocal =
-      window.location.hostname === "localhost" ||
-      window.location.hostname === "127.0.0.1";
-    if (isLocal) {
+    if (import.meta.env?.VITE_API_BASE) {
+      return import.meta.env.VITE_API_BASE.replace(/\/+$/, "");
+    }
+
+    const { hostname, port, origin } = window.location;
+    const isViteDev =
+      (hostname === "localhost" || hostname === "127.0.0.1") &&
+      (port === "5173" || port === "3000" || port === "4173");
+    if (isViteDev) {
       return DEFAULT_LOCAL_URL;
     }
-  }
 
-  if (import.meta.env?.VITE_API_BASE) {
-    return import.meta.env.VITE_API_BASE.replace(/\/+$/, "");
+    if (origin && !hostname.endsWith("vercel.app")) {
+      return origin.replace(/\/+$/, "");
+    }
   }
 
   return DEFAULT_TUNNEL_URL;
@@ -1687,11 +1692,17 @@ export default function App() {
 
                       <strong>
                         {septalDefect?.vsd?.detected === true
-                          ? "VSD defect suspected"
+                          ? "VSD defect detected"
                           : septalDefect?.vsd?.detected === false
                           ? "No VSD defect"
                           : "Result unavailable"}
                       </strong>
+
+                      {septalDefect?.ai_prediction?.vsd?.probability !== undefined && (
+                        <small style={{ display: "block", marginTop: "6px", color: "var(--muted)", fontSize: "12px" }}>
+                          AI Probability: {(Number(septalDefect.ai_prediction.vsd.probability) * 100).toFixed(1)}%
+                        </small>
+                      )}
 
                     </div>
 
@@ -1703,11 +1714,17 @@ export default function App() {
 
                       <strong>
                         {septalDefect?.asd?.detected === true
-                          ? "ASD defect suspected"
+                          ? "ASD defect detected"
                           : septalDefect?.asd?.detected === false
                           ? "No ASD defect"
                           : "Result unavailable"}
                       </strong>
+
+                      {septalDefect?.ai_prediction?.asd?.probability !== undefined && (
+                        <small style={{ display: "block", marginTop: "6px", color: "var(--muted)", fontSize: "12px" }}>
+                          AI Probability: {(Number(septalDefect.ai_prediction.asd.probability) * 100).toFixed(1)}%
+                        </small>
+                      )}
 
                     </div>
 
@@ -1728,6 +1745,22 @@ export default function App() {
                     </strong>
 
                   </div>
+
+                  {(septalDefect?.vsd?.detected || septalDefect?.asd?.detected) && (
+                    <div
+                      style={{
+                        marginTop: "14px",
+                        padding: "10px 14px",
+                        borderRadius: "12px",
+                        background: "rgba(99, 91, 255, 0.08)",
+                        border: "1px solid rgba(99, 91, 255, 0.22)",
+                        fontSize: "13px",
+                        color: "var(--ink-soft)",
+                      }}
+                    >
+                      Septal defect hole localized in <strong>Section 08 (3D Heart Model)</strong> below. Translucent X-Ray View is enabled automatically — use <strong>Focus VSD Hole</strong> / <strong>Focus ASD Hole</strong> in the 3D toolbar to inspect the opening.
+                    </div>
+                  )}
 
                   
 

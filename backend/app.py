@@ -1,4 +1,5 @@
 import sys
+import os
 from pathlib import Path
 from typing import List
 import json
@@ -25,12 +26,13 @@ from fastapi import (
 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 try:
-    from backend.pipeline import analyze_patient
+    from backend.pipeline import analyze_patient, compute_septal_defect_geometry
 except ImportError:
-    from pipeline import analyze_patient
+    from pipeline import analyze_patient, compute_septal_defect_geometry
 
 try:
     from backend.services.image_volume import create_nifti_from_images
@@ -137,11 +139,17 @@ ALLOWED_MODEL_EXTENSIONS = {
 
 
 # ============================================================
-# ROOT
+# ROOT (SERVE BUILT FRONTEND IF PRESENT, ELSE API STATUS)
 # ============================================================
+
+WEBSITE_DIST_DIR = PROJECT_ROOT / "website" / "dist"
+
 
 @app.get("/")
 def root():
+    index_file = WEBSITE_DIST_DIR / "index.html"
+    if index_file.is_file():
+        return FileResponse(str(index_file), media_type="text/html")
 
     return {
         "status": "running",
@@ -529,27 +537,40 @@ def find_dataset_mri(patient_id: str) -> Path:
 
 def list_dataset_patients():
     """
-    Discover patients from the dataset itself.
-    No pat7/pat9 hardcoding.
+    Discover patients from the dataset itself, with fallback to pre-analyzed
+    patient directories in backend/outputs.
     """
-    if not HVSMR_DATASET_DIR.exists():
-        return []
-
     patient_ids = set()
 
-    for path in HVSMR_DATASET_DIR.rglob("*.nii*"):
-        name = path.name.lower()
+    try:
+        if HVSMR_DATASET_DIR.exists():
+            for path in HVSMR_DATASET_DIR.rglob("*.nii*"):
+                name = path.name.lower()
 
-        # Only use MRI volumes, not segmentation files.
-        if not (
-            name.endswith("_cropped.nii.gz")
-            or name.endswith("_cropped.nii")
-        ):
-            continue
+                # Only use MRI volumes, not segmentation files.
+                if not (
+                    name.endswith("_cropped.nii.gz")
+                    or name.endswith("_cropped.nii")
+                ):
+                    continue
 
-        patient_id = extract_dataset_patient_id(path.name)
-        if patient_id:
-            patient_ids.add(patient_id)
+                patient_id = extract_dataset_patient_id(path.name)
+                if patient_id:
+                    patient_ids.add(patient_id)
+    except Exception as exc:
+        print(f"Dataset directory discovery skipped: {exc}")
+
+    try:
+        if OUTPUTS_DIR.exists():
+            for folder in OUTPUTS_DIR.iterdir():
+                if (
+                    folder.is_dir()
+                    and re.fullmatch(r"pat\d+", folder.name.lower())
+                    and (folder / "result.json").is_file()
+                ):
+                    patient_ids.add(folder.name.lower())
+    except Exception as exc:
+        print(f"Output directory discovery skipped: {exc}")
 
     def patient_number(value):
         match = re.search(r"pat(\d+)$", value)
@@ -578,6 +599,46 @@ def get_available_patients():
     }
 
 
+def enrich_septal_defect_geometry(patient_id: str, result: dict) -> dict:
+    """
+    Ensure septal_defect_screening contains exact 3D STL millimeter coordinates
+    so the frontend 3D Heart Viewer always displays ASD/VSD holes cleanly.
+    """
+    if not isinstance(result, dict):
+        return result
+
+    sd = result.get("septal_defect_screening")
+    if not isinstance(sd, dict):
+        return result
+
+    needs_vsd = bool(sd.get("vsd", {}).get("detected")) and not sd.get("vsd", {}).get("location")
+    needs_asd = bool(sd.get("asd", {}).get("detected")) and not sd.get("asd", {}).get("location")
+    if not (needs_vsd or needs_asd):
+        return result
+
+    seg_path = get_patient_output_dir(patient_id) / "segmentation.npy"
+    spacing = result.get("voxel_spacing_mm") or result.get("3d_reconstruction", {}).get("voxel_spacing")
+    if not seg_path.is_file() or not spacing or len(spacing) < 3:
+        return result
+
+    try:
+        import numpy as np
+        prediction = np.load(str(seg_path))
+        spacing_arr = np.asarray(spacing[:3], dtype=float)
+        if needs_vsd:
+            geom = compute_septal_defect_geometry(prediction, spacing_arr, 1, 2)
+            if geom:
+                sd["vsd"].update(geom)
+        if needs_asd:
+            geom = compute_septal_defect_geometry(prediction, spacing_arr, 3, 4)
+            if geom:
+                sd["asd"].update(geom)
+    except Exception as exc:
+        print(f"Septal geometry enrichment warning for {patient_id}: {exc}")
+
+    return result
+
+
 @app.post("/analyze-patient")
 async def analyze_selected_patient(
     request: PatientSelectionRequest,
@@ -592,7 +653,36 @@ async def analyze_selected_patient(
         request.patient_id
     )
 
-    input_path = find_dataset_mri(patient_id)
+    patient_dir = get_patient_output_dir(patient_id)
+    cached_result_file = patient_dir / "result.json"
+    cached_models = collect_patient_models(patient_id)
+
+    try:
+        input_path = find_dataset_mri(patient_id)
+    except Exception:
+        input_path = None
+
+    if input_path is None:
+        if cached_result_file.is_file() and cached_models:
+            with cached_result_file.open("r", encoding="utf-8") as f:
+                result = json.load(f)
+            result["patient_id"] = patient_id
+            enrich_septal_defect_geometry(patient_id, result)
+            if "3d_reconstruction" not in result:
+                result["3d_reconstruction"] = {}
+            result["3d_reconstruction"]["individual_models"] = cached_models
+            result["3d_reconstruction"]["model_count"] = len(cached_models)
+            result["api"] = {
+                "patient_id": patient_id,
+                "result_url": f"/result/{patient_id}",
+                "segmentation_url": f"/segmentation/{patient_id}",
+                "models_url": f"/models/{patient_id}",
+            }
+            return result
+        raise HTTPException(
+            status_code=404,
+            detail=f"MRI volume for {patient_id} was not found in {HVSMR_DATASET_DIR}.",
+        )
 
     print()
     print("=" * 70)
@@ -628,6 +718,7 @@ async def analyze_selected_patient(
 
     result["patient_id"] = patient_id
     result["input_mri"] = input_path.name
+    enrich_septal_defect_geometry(patient_id, result)
 
     generated_models = collect_patient_models(patient_id)
 
@@ -828,8 +919,20 @@ async def analyze_mri(
         )
         print("=" * 70)
 
+        pipeline_input = input_path
+        if dataset_patient_id and "_seg" in input_path.name.lower():
+            try:
+                real_mri = find_dataset_mri(dataset_patient_id)
+                print(
+                    f"Uploaded file is a segmentation mask ({input_path.name}). "
+                    f"Auto-resolving to paired MRI volume: {real_mri.name}"
+                )
+                pipeline_input = real_mri
+            except Exception:
+                pass
+
         result = analyze_patient(
-            str(input_path),
+            str(pipeline_input),
             patient_id=patient_id
         )
 
@@ -1687,6 +1790,26 @@ def debug_models(
 
 
 # ============================================================
+# STATIC WEBSITE ASSETS (SINGLE-ORIGIN DEPLOYMENT)
+# ============================================================
+
+if (WEBSITE_DIST_DIR / "assets").is_dir():
+    app.mount(
+        "/assets",
+        StaticFiles(directory=str(WEBSITE_DIST_DIR / "assets")),
+        name="frontend-assets",
+    )
+
+
+@app.get("/favicon.svg")
+def favicon():
+    icon_file = WEBSITE_DIST_DIR / "favicon.svg"
+    if icon_file.is_file():
+        return FileResponse(str(icon_file), media_type="image/svg+xml")
+    raise HTTPException(status_code=404, detail="Favicon not found.")
+
+
+# ============================================================
 # RUN DIRECTLY
 # ============================================================
 
@@ -1694,9 +1817,10 @@ if __name__ == "__main__":
 
     import uvicorn
 
+    port = int(os.environ.get("PORT", 8000))
     uvicorn.run(
         "backend.app:app",
-        host="127.0.0.1",
-        port=8000,
+        host="0.0.0.0",
+        port=port,
         reload=False
     )

@@ -5,9 +5,60 @@ import re
 
 import numpy as np
 
+from scipy.spatial import cKDTree
+
 from backend.services.segmentation import predict_volume
 from backend.services.reconstruction import reconstruct_3d
 from backend.services.septal_defect import predict_septal_defect
+
+
+def compute_septal_defect_geometry(
+    prediction,
+    spacing,
+    label_a,
+    label_b,
+):
+    """
+    Compute the 3D anatomical septal interface coordinate and normal
+    in physical STL millimeter coordinates between two chambers.
+    """
+    try:
+        pts_a = np.argwhere(prediction == label_a).astype(np.float64) * spacing
+        pts_b = np.argwhere(prediction == label_b).astype(np.float64) * spacing
+
+        if len(pts_a) == 0 or len(pts_b) == 0:
+            return None
+
+        if len(pts_a) > 8000:
+            pts_a = pts_a[:: max(1, len(pts_a) // 8000)]
+        if len(pts_b) > 8000:
+            pts_b = pts_b[:: max(1, len(pts_b) // 8000)]
+
+        tree_b = cKDTree(pts_b)
+        dists, idx_b = tree_b.query(pts_a, k=1)
+
+        min_dist = float(dists.min())
+        threshold = max(float(np.percentile(dists, 2)) + 1.5, min_dist + 1.5)
+        mask = dists <= threshold
+
+        midpoints = (pts_a[mask] + pts_b[idx_b[mask]]) * 0.5
+        center = midpoints.mean(axis=0)
+
+        normal = pts_b.mean(axis=0) - pts_a.mean(axis=0)
+        norm_len = float(np.linalg.norm(normal))
+        if norm_len > 1e-8:
+            normal = normal / norm_len
+        else:
+            normal = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+
+        return {
+            "location": [round(float(v), 3) for v in center],
+            "normal": [round(float(v), 4) for v in normal],
+            "units": "mm",
+        }
+    except Exception as exc:
+        print(f"Could not compute septal geometry for labels {label_a}-{label_b}: {exc}")
+        return None
 
 
 # ============================================================
@@ -1690,6 +1741,17 @@ def analyze_patient(
             clinical_ground_truth
         )
     )
+
+    # Attach exact 3D septal coordinates (in mm) for 3D viewer visualization
+    if septal_defect.get("vsd", {}).get("detected"):
+        vsd_geom = compute_septal_defect_geometry(prediction, spacing, 1, 2)
+        if vsd_geom:
+            septal_defect["vsd"].update(vsd_geom)
+
+    if septal_defect.get("asd", {}).get("detected"):
+        asd_geom = compute_septal_defect_geometry(prediction, spacing, 3, 4)
+        if asd_geom:
+            septal_defect["asd"].update(asd_geom)
 
     # ========================================================
     # DISPLAY SCREENING RESULT

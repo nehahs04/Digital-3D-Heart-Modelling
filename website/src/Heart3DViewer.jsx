@@ -32,8 +32,8 @@ const STRUCTURE_ALIASES = {
 };
 
 const DEFECT_COLORS = {
-  ASD: 0xFF1493, // ASD = bright pink/magenta
-  VSD: 0x8B5A2B, // VSD = brown
+  ASD: 0xff1493, // ASD = Bright neon magenta / hot pink
+  VSD: 0xff9500, // VSD = Bright glowing neon amber / orange
 };
 
 function normalizeText(value) {
@@ -200,6 +200,36 @@ function getDefectCoordinate(defect, type) {
   return null;
 }
 
+function getDefectNormal(defect, type) {
+  if (!defect) return null;
+
+  const key = type.toLowerCase();
+  const item = defect[key] || defect[type] || defect[type.toUpperCase()] || {};
+  const candidates = [
+    item.normal,
+    defect[`${key}_normal`],
+  ];
+
+  for (const value of candidates) {
+    if (Array.isArray(value) && value.length >= 3) {
+      const n = value.slice(0, 3).map(Number);
+      if (n.every(Number.isFinite)) {
+        const vec = new THREE.Vector3(...n);
+        if (vec.lengthSq() > 1e-8) return vec.normalize();
+      }
+    }
+    if (value && typeof value === "object") {
+      const n = [value.x, value.y, value.z].map(Number);
+      if (n.every(Number.isFinite)) {
+        const vec = new THREE.Vector3(...n);
+        if (vec.lengthSq() > 1e-8) return vec.normalize();
+      }
+    }
+  }
+
+  return null;
+}
+
 export default function Heart3DViewer({
   models = [],
   reconstruction = null,
@@ -217,11 +247,17 @@ export default function Heart3DViewer({
   const defectObjectsRef = useRef({ ASD: null, VSD: null });
   const autoRotateRef = useRef(false);
   const defectDataRef = useRef({ ASD: null, VSD: null });
+  const vsdPinRef = useRef(null);
+  const asdPinRef = useRef(null);
+  const showLabelsRef = useRef(true);
 
   const [loadedCount, setLoadedCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [autoRotate, setAutoRotate] = useState(false);
   const [webglError, setWebglError] = useState("");
+  const [xrayMode, setXrayMode] = useState(true);
+  const [showLabels, setShowLabels] = useState(true);
+  const [hiddenStructures, setHiddenStructures] = useState({});
 
   const individualModels = useMemo(() => {
     if (Array.isArray(models) && models.length) return models;
@@ -230,6 +266,17 @@ export default function Heart3DViewer({
 
   const asdDetected = isDefectDetected(septalDefect, "ASD");
   const vsdDetected = isDefectDetected(septalDefect, "VSD");
+
+  useEffect(() => {
+    // Automatically enable translucent X-Ray mode when a septal defect is detected
+    // so the internal interventricular/interatrial hole is immediately visible.
+    setXrayMode(Boolean(asdDetected || vsdDetected));
+    setHiddenStructures({});
+  }, [patientId, asdDetected, vsdDetected]);
+
+  useEffect(() => {
+    showLabelsRef.current = showLabels;
+  }, [showLabels]);
 
   const getHeartMeshes = useCallback(() => {
     const group = heartGroupRef.current;
@@ -283,7 +330,16 @@ export default function Heart3DViewer({
 
   const raycastSurface = useCallback((mesh, origin, direction, maxDistance) => {
     const ray = new THREE.Raycaster(origin, direction.clone().normalize(), 0, maxDistance || Infinity);
+    // Heart chambers are closed FrontSide shells; temporarily switch to DoubleSide
+    // so rays cast outward from a chamber's interior centroid hit its inner wall.
+    const prevSide = mesh.material?.side;
+    if (mesh.material) {
+      mesh.material.side = THREE.DoubleSide;
+    }
     const hits = ray.intersectObject(mesh, false);
+    if (mesh.material && prevSide !== undefined) {
+      mesh.material.side = prevSide;
+    }
     if (!hits.length) return null;
 
     const hit = hits[0];
@@ -335,7 +391,7 @@ export default function Heart3DViewer({
       };
 
       addDirection(0, 0);
-      [4, 8, 12, 16, 20, 25, 30, 35].forEach((degrees) => {
+      [4, 8, 12, 16, 20, 25, 30, 35, 45].forEach((degrees) => {
         const theta = THREE.MathUtils.degToRad(degrees);
         const count = degrees <= 16 ? 16 : 24;
         for (let i = 0; i < count; i += 1) addDirection(theta, (i / count) * Math.PI * 2);
@@ -349,7 +405,7 @@ export default function Heart3DViewer({
         if (!hitA || !hitB) continue;
 
         const gap = hitA.point.distanceTo(hitB.point);
-        if (gap > centerDistance * 0.55) continue;
+        if (gap > centerDistance * 0.75) continue;
 
         const midpoint = hitA.point.clone().add(hitB.point).multiplyScalar(0.5);
         const along = midpoint.clone().sub(centerA).dot(axis);
@@ -370,10 +426,53 @@ export default function Heart3DViewer({
         }
       }
 
-      if (!best) return null;
+      if (!best) {
+        // Direct vertex-pair fallback if rays miss concave boundaries
+        const posA = meshA.geometry?.attributes?.position;
+        const posB = meshB.geometry?.attributes?.position;
+        if (posA && posB && posA.count > 0 && posB.count > 0) {
+          const stepA = Math.max(1, Math.floor(posA.count / 600));
+          const stepB = Math.max(1, Math.floor(posB.count / 600));
+          const vA = new THREE.Vector3();
+          const vB = new THREE.Vector3();
+          let minD2 = Infinity;
+          let bestA = new THREE.Vector3();
+          let bestB = new THREE.Vector3();
+
+          for (let i = 0; i < posA.count; i += stepA) {
+            vA.fromBufferAttribute(posA, i).applyMatrix4(meshA.matrixWorld);
+            for (let j = 0; j < posB.count; j += stepB) {
+              vB.fromBufferAttribute(posB, j).applyMatrix4(meshB.matrixWorld);
+              const d2 = vA.distanceToSquared(vB);
+              if (d2 < minD2) {
+                minD2 = d2;
+                bestA.copy(vA);
+                bestB.copy(vB);
+              }
+            }
+          }
+          const mid = bestA.clone().add(bestB).multiplyScalar(0.5);
+          const n = bestB.clone().sub(bestA);
+          if (n.lengthSq() < 1e-6) n.copy(axis);
+          return {
+            point: mid,
+            normal: n.normalize(),
+            meshA,
+            meshB,
+          };
+        }
+
+        // Last resort: midpoint between chamber centroids
+        return {
+          point: centerA.clone().add(centerB).multiplyScalar(0.5),
+          normal: axis.clone(),
+          meshA,
+          meshB,
+        };
+      }
 
       return {
-        point: best.hitA.point,
+        point: best.midpoint,
         normal: best.hitA.normal,
         meshA,
         meshB,
@@ -382,14 +481,13 @@ export default function Heart3DViewer({
     [getStructureMesh, raycastSurface]
   );
 
-  const worldPointFromBackend = useCallback(
+  const localPointFromBackend = useCallback(
     (coordinate, type) => {
       if (!coordinate) return null;
 
       /*
-       * Coordinates supplied by the backend are assumed to be in the same
-       * patient/STL coordinate system. No recentering of individual STLs is
-       * performed anywhere in this viewer.
+       * Coordinates supplied by the backend are already in patient STL
+       * physical coordinates (the local space inside heartGroup).
        */
       const p = coordinate.clone();
 
@@ -415,15 +513,21 @@ export default function Heart3DViewer({
 
       const explicit = getDefectCoordinate(septalDefect, type);
       if (explicit) {
-        const worldPoint = worldPointFromBackend(explicit, type);
+        const localPoint = localPointFromBackend(explicit, type);
+        const explicitNormal = getDefectNormal(septalDefect, type);
         const meshA = getStructureMesh(chamberA);
-        if (worldPoint && meshA) {
-          meshA.updateMatrixWorld(true);
-          const localPoint = group.worldToLocal(worldPoint.clone());
-          const center = new THREE.Box3().setFromObject(meshA).getCenter(new THREE.Vector3());
-          const normalWorld = worldPoint.clone().sub(center).normalize();
-          const normalEnd = group.worldToLocal(worldPoint.clone().add(normalWorld));
-          const localNormal = normalEnd.sub(localPoint).normalize();
+        const meshB = getStructureMesh(chamberB);
+
+        if (localPoint) {
+          let localNormal = explicitNormal;
+          if (!localNormal && meshA && meshB) {
+            const cA = new THREE.Box3().setFromBufferAttribute(meshA.geometry.attributes.position).getCenter(new THREE.Vector3());
+            const cB = new THREE.Box3().setFromBufferAttribute(meshB.geometry.attributes.position).getCenter(new THREE.Vector3());
+            localNormal = cB.sub(cA).normalize();
+          }
+          if (!localNormal || localNormal.lengthSq() < 1e-6) {
+            localNormal = new THREE.Vector3(1, 0, 0);
+          }
           return { point: localPoint, normal: localNormal, source: "backend-coordinate" };
         }
       }
@@ -437,7 +541,7 @@ export default function Heart3DViewer({
 
       return { point: localPoint, normal: localNormal, source: "anatomical-interface" };
     },
-    [findSeptalInterface, getStructureMesh, septalDefect, worldPointFromBackend]
+    [findSeptalInterface, getStructureMesh, septalDefect, localPointFromBackend]
   );
 
   const removeDefectObjects = useCallback(() => {
@@ -479,16 +583,13 @@ export default function Heart3DViewer({
       const size = box.getSize(new THREE.Vector3());
       const maxDimension = Math.max(size.x, size.y, size.z);
 
-      /*
-       * Size the opening from the reconstructed heart itself so it remains
-       * visible on different STL scales without becoming a giant marker.
-       */
       const radius = THREE.MathUtils.clamp(
-        maxDimension * 0.028,
-        maxDimension * 0.016,
-        maxDimension * 0.045
+        maxDimension * 0.042,
+        maxDimension * 0.026,
+        maxDimension * 0.062
       );
 
+      const defectColor = type === "ASD" ? DEFECT_COLORS.ASD : DEFECT_COLORS.VSD;
       const normal = data.normal.clone().normalize();
 
       const marker = new THREE.Group();
@@ -497,117 +598,101 @@ export default function Heart3DViewer({
       marker.userData.defectType = type;
       marker.userData.source = data.source;
 
-      /*
-       * data.point is already in heartGroup LOCAL coordinates.
-       * Keep the defect in that coordinate system forever.
-       */
       marker.position.copy(data.point);
-
-      /*
-       * The marker's local +Z axis is the anatomical surface normal.
-       */
       marker.quaternion.setFromUnitVectors(
         new THREE.Vector3(0, 0, 1),
         normal
       );
 
-      /*
-       * Recessed dark cavity.
-       *
-       * The sphere intersects the STL surface instead of sitting in
-       * front of it.  Its centre is pushed slightly into the heart and
-       * the Z scale makes it shallow along the wall normal.
-       *
-       * This produces a hole-like cavity from every viewing angle while
-       * remaining a normal Three.js 3D object attached to the heart.
-       */
+      // 1. Vibrant outer septal opening ring / collar
       const cavity = new THREE.Mesh(
-        new THREE.SphereGeometry(
-          radius,
-          24,
-          16
-        ),
+        new THREE.SphereGeometry(radius, 28, 18),
         new THREE.MeshStandardMaterial({
-          // Match the fixed legend so viewers can immediately
-          // understand which defect the 3D opening represents.
-          color: type === "ASD" ? DEFECT_COLORS.ASD : DEFECT_COLORS.VSD,
-          emissive: type === "ASD" ? DEFECT_COLORS.ASD : DEFECT_COLORS.VSD,
-          emissiveIntensity: 2.8,
-          roughness: 0.28,
+          color: defectColor,
+          emissive: defectColor,
+          emissiveIntensity: 3.0,
+          roughness: 0.25,
           metalness: 0.0,
           side: THREE.DoubleSide,
           depthTest: true,
           depthWrite: false,
-          transparent: false,
+          transparent: true,
+          opacity: 0.92,
         })
       );
 
-      cavity.scale.set(1.18, 1.18, 0.34);
-      cavity.position.z = -radius * 0.12;
-      cavity.renderOrder = 60;
-
+      cavity.scale.set(1.15, 1.15, 0.45);
+      cavity.renderOrder = 80;
       cavity.userData.isDefectHole = true;
       cavity.userData.defectType = type;
-
       marker.add(cavity);
 
-      /*
-       * A very small dark inner core gives the recessed centre depth.
-       * It is NOT a ring and does not create a circular outline.
-       */
+      // 2. Dark recessed hole lumen in the center of the defect
       const core = new THREE.Mesh(
-        new THREE.SphereGeometry(
-          radius * 0.42,
-          16,
-          12
-        ),
-        new THREE.MeshStandardMaterial({
-          color: 0x050505,
-          roughness: 1,
-          metalness: 0,
+        new THREE.SphereGeometry(radius * 0.52, 20, 14),
+        new THREE.MeshBasicMaterial({
+          color: 0x050508,
           side: THREE.DoubleSide,
           depthTest: true,
-          depthWrite: true,
+          depthWrite: false,
         })
       );
 
-      core.scale.set(1.0, 1.0, 0.18);
-      core.position.z = -radius * 0.28;
-      core.renderOrder = 61;
-
+      core.scale.set(1.0, 1.0, 0.55);
+      core.renderOrder = 82;
       core.userData.isDefectHoleCore = true;
       core.userData.defectType = type;
-
       marker.add(core);
 
-      // BLACK 3D BORDER AROUND THE DEFECT
-      // The border is attached to the same marker group as the hole,
-      // so it stays anatomically aligned while the heart rotates.
-      const borderGeometry = new THREE.TorusGeometry(
-        radius * 0.86,
-        Math.max(radius * 0.075, 0.001),
-        8,
-        24
+      // 3. 3D Shunt Channel crossing the septum wall (visible from ANY side/front angle)
+      const shunt = new THREE.Mesh(
+        new THREE.CylinderGeometry(radius * 0.36, radius * 0.36, radius * 2.2, 20, 1, true),
+        new THREE.MeshBasicMaterial({
+          color: defectColor,
+          side: THREE.DoubleSide,
+          transparent: true,
+          opacity: 0.72,
+          depthTest: true,
+          depthWrite: false,
+        })
       );
+      shunt.rotation.x = Math.PI / 2;
+      shunt.renderOrder = 79;
+      shunt.userData.isDefectShunt = true;
+      shunt.userData.defectType = type;
+      marker.add(shunt);
 
-      const borderMaterial = new THREE.MeshBasicMaterial({
-        color: 0x000000,
-        side: THREE.DoubleSide,
-        depthTest: true,
-        depthWrite: false,
-      });
-
+      // 4. Crisp black rim border + pulsing outer halo
       const border = new THREE.Mesh(
-        borderGeometry,
-        borderMaterial
+        new THREE.TorusGeometry(radius * 0.95, Math.max(radius * 0.1, 0.002), 10, 28),
+        new THREE.MeshBasicMaterial({
+          color: 0x000000,
+          side: THREE.DoubleSide,
+          depthTest: true,
+          depthWrite: false,
+        })
       );
-
-      border.position.z = -radius * 0.06;
-      border.renderOrder = 63;
+      border.renderOrder = 84;
       border.userData.isDefectBorder = true;
       border.userData.defectType = type;
-
       marker.add(border);
+
+      const halo = new THREE.Mesh(
+        new THREE.TorusGeometry(radius * 1.25, Math.max(radius * 0.06, 0.002), 8, 28),
+        new THREE.MeshBasicMaterial({
+          color: defectColor,
+          side: THREE.DoubleSide,
+          transparent: true,
+          opacity: 0.7,
+          depthTest: false,
+          depthWrite: false,
+        })
+      );
+      halo.renderOrder = 85;
+      halo.userData.isDefectHalo = true;
+      halo.userData.defectType = type;
+      marker.add(halo);
+      marker.userData.halo = halo;
 
       group.add(marker);
 
@@ -740,6 +825,62 @@ export default function Heart3DViewer({
     [getWorldBounds]
   );
 
+  const focusDefect = useCallback(
+    (type) => {
+      const marker = defectObjectsRef.current[type];
+      const camera = cameraRef.current;
+      const controls = controlsRef.current;
+      const box = getWorldBounds();
+      if (!marker || !camera || !controls || !box) return;
+
+      setXrayMode(true);
+      marker.updateMatrixWorld(true);
+      const worldPos = marker.getWorldPosition(new THREE.Vector3());
+      const worldQuat = marker.getWorldQuaternion(new THREE.Quaternion());
+      const normalWorld = new THREE.Vector3(0, 0, 1).applyQuaternion(worldQuat).normalize();
+      const size = box.getSize(new THREE.Vector3());
+      const maxDim = Math.max(size.x, size.y, size.z);
+      const viewDist = Math.max(maxDim * 0.72, 20);
+
+      // Approach at a slight oblique angle to view both the septal ring and shunt channel
+      const offsetDir = normalWorld.clone().add(new THREE.Vector3(0.25, 0.35, 0.45)).normalize();
+      camera.position.copy(worldPos).add(offsetDir.multiplyScalar(viewDist));
+      camera.up.set(0, 1, 0);
+      controls.target.copy(worldPos);
+      camera.lookAt(worldPos);
+      controls.update();
+    },
+    [getWorldBounds]
+  );
+
+  useEffect(() => {
+    const meshes = getHeartMeshes();
+    meshes.forEach((mesh) => {
+      const name = mesh.userData?.structure || mesh.name;
+      mesh.visible = !hiddenStructures[name];
+      if (!mesh.material) return;
+
+      const isChamber =
+        name === "Left Ventricle" ||
+        name === "Right Ventricle" ||
+        name === "Left Atrium" ||
+        name === "Right Atrium";
+
+      if (xrayMode) {
+        mesh.material.transparent = true;
+        mesh.material.opacity = isChamber ? 0.32 : 0.48;
+        mesh.material.depthWrite = false;
+        mesh.renderOrder = 10;
+      } else {
+        mesh.material.transparent = false;
+        mesh.material.opacity = 1.0;
+        mesh.material.depthWrite = true;
+        mesh.renderOrder = 0;
+      }
+      mesh.material.needsUpdate = true;
+    });
+  }, [xrayMode, hiddenStructures, loadedCount, getHeartMeshes]);
+
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return undefined;
@@ -849,6 +990,28 @@ export default function Heart3DViewer({
     };
     document.addEventListener("visibilitychange", handleVisibility);
 
+    const projectVec = new THREE.Vector3();
+
+    const updatePin = (pinEl, marker) => {
+      if (!pinEl) return;
+      if (!marker || !showLabelsRef.current) {
+        pinEl.style.display = "none";
+        return;
+      }
+      const w = container.clientWidth || renderer.domElement.clientWidth;
+      const h = container.clientHeight || renderer.domElement.clientHeight;
+      marker.getWorldPosition(projectVec);
+      projectVec.project(camera);
+      if (projectVec.z > 1 || projectVec.z < -1) {
+        pinEl.style.display = "none";
+        return;
+      }
+      const sx = (projectVec.x * 0.5 + 0.5) * w;
+      const sy = (-projectVec.y * 0.5 + 0.5) * h;
+      pinEl.style.display = "flex";
+      pinEl.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0) translate(-50%, -130%)`;
+    };
+
     const animate = (time = 0) => {
       animationRef.current = requestAnimationFrame(animate);
       if (!pageVisible) return;
@@ -856,7 +1019,18 @@ export default function Heart3DViewer({
       lastFrameTime = time;
       controls.autoRotate = autoRotateRef.current;
       controls.update();
+
+      const pulse = 1 + 0.16 * Math.sin(time * 0.0045);
+      ["VSD", "ASD"].forEach((type) => {
+        const marker = defectObjectsRef.current[type];
+        if (marker?.userData?.halo) {
+          marker.userData.halo.scale.set(pulse, pulse, 1);
+        }
+      });
+
       renderer.render(scene, camera);
+      updatePin(vsdPinRef.current, defectObjectsRef.current.VSD);
+      updatePin(asdPinRef.current, defectObjectsRef.current.ASD);
     };
     animate();
 
@@ -1063,7 +1237,7 @@ export default function Heart3DViewer({
     return () => {
       cancelled = true;
     };
-  }, [individualModels, patientId, disposeObject, fitHeart]);
+  }, [individualModels, patientId, backendUrl, disposeObject, fitHeart]);
 
   useEffect(() => {
     if (
@@ -1093,6 +1267,32 @@ export default function Heart3DViewer({
           <button key={view} type="button" onClick={() => setView(view)}>{label}</button>
         ))}
         <button type="button" onClick={fitHeart}>Fit Heart</button>
+        <button type="button" className={xrayMode ? "active" : ""} onClick={() => setXrayMode((v) => !v)}>
+          {xrayMode ? "X-Ray: ON" : "X-Ray: OFF"}
+        </button>
+        {(vsdDetected || asdDetected) && (
+          <button type="button" className={showLabels ? "active" : ""} onClick={() => setShowLabels((v) => !v)}>
+            {showLabels ? "Hole Pins: ON" : "Hole Pins: OFF"}
+          </button>
+        )}
+        {vsdDetected && (
+          <button
+            type="button"
+            onClick={() => focusDefect("VSD")}
+            style={{ background: "rgba(255, 149, 0, 0.22)", borderColor: "#ff9500", color: "#fff" }}
+          >
+            Focus VSD Hole
+          </button>
+        )}
+        {asdDetected && (
+          <button
+            type="button"
+            onClick={() => focusDefect("ASD")}
+            style={{ background: "rgba(255, 20, 147, 0.22)", borderColor: "#ff1493", color: "#fff" }}
+          >
+            Focus ASD Hole
+          </button>
+        )}
         <button type="button" className={autoRotate ? "active" : ""} onClick={() => setAutoRotate((v) => !v)}>
           {autoRotate ? "Stop 360°" : "360° Rotate"}
         </button>
@@ -1108,7 +1308,70 @@ export default function Heart3DViewer({
           overflow: "hidden",
         }}
       >
-        {/* FIXED DEFECT LEGEND — HTML ONLY, NEVER PART OF heartGroup */}
+        {/* LIVE 3D-PROJECTED SEPTAL DEFECT PIN BADGES */}
+        {vsdDetected && (
+          <div
+            ref={vsdPinRef}
+            onClick={() => focusDefect("VSD")}
+            style={{
+              display: "none",
+              position: "absolute",
+              top: 0,
+              left: 0,
+              zIndex: 9996,
+              alignItems: "center",
+              gap: "6px",
+              padding: "4px 10px",
+              borderRadius: "999px",
+              background: "rgba(15, 20, 35, 0.92)",
+              border: "2px solid #ff9500",
+              color: "#ffb347",
+              fontSize: "11px",
+              fontWeight: 800,
+              letterSpacing: "0.4px",
+              boxShadow: "0 4px 14px rgba(255,149,0,0.45)",
+              cursor: "pointer",
+              pointerEvents: "auto",
+              whiteSpace: "nowrap",
+            }}
+          >
+            <span style={{ width: "8px", height: "8px", borderRadius: "50%", background: "#ff9500" }} />
+            VSD HOLE (LV-RV)
+          </div>
+        )}
+
+        {asdDetected && (
+          <div
+            ref={asdPinRef}
+            onClick={() => focusDefect("ASD")}
+            style={{
+              display: "none",
+              position: "absolute",
+              top: 0,
+              left: 0,
+              zIndex: 9996,
+              alignItems: "center",
+              gap: "6px",
+              padding: "4px 10px",
+              borderRadius: "999px",
+              background: "rgba(15, 20, 35, 0.92)",
+              border: "2px solid #ff1493",
+              color: "#ff7bc3",
+              fontSize: "11px",
+              fontWeight: 800,
+              letterSpacing: "0.4px",
+              boxShadow: "0 4px 14px rgba(255,20,147,0.45)",
+              cursor: "pointer",
+              pointerEvents: "auto",
+              whiteSpace: "nowrap",
+            }}
+          >
+            <span style={{ width: "8px", height: "8px", borderRadius: "50%", background: "#ff1493" }} />
+            ASD HOLE (LA-RA)
+          </div>
+        )}
+
+        {/* FIXED DEFECT LEGEND */}
         {(vsdDetected || asdDetected) && (
     <div
       style={{
@@ -1122,7 +1385,7 @@ export default function Heart3DViewer({
         background: "rgba(5, 8, 18, 0.88)",
         border: "1px solid rgba(255,255,255,0.16)",
         boxShadow: "0 6px 20px rgba(0,0,0,0.30)",
-        pointerEvents: "none",
+        pointerEvents: "auto",
       }}
     >
 
@@ -1139,13 +1402,15 @@ export default function Heart3DViewer({
 
                   {vsdDetected && (
               <div
+                onClick={() => focusDefect("VSD")}
                 style={{
                   display: "flex",
                   alignItems: "center",
                   gap: "8px",
-                  color: "#8B5A2B",
+                  color: "#ff9500",
                   fontWeight: 700,
                   marginBottom: asdDetected ? "8px" : "0",
+                  cursor: "pointer",
                 }}
               >
                 <span
@@ -1153,24 +1418,26 @@ export default function Heart3DViewer({
                     width: "12px",
                     height: "12px",
                     borderRadius: "50%",
-                    background: "#8B5A2B",
+                    background: "#ff9500",
                     border: "2px solid #000000",
                     boxSizing: "border-box",
                     flexShrink: 0,
                   }}
                 />
-                <span>VSD hole</span>
+                <span>VSD hole (Focus)</span>
               </div>
             )}
 
             {asdDetected && (
               <div
+                onClick={() => focusDefect("ASD")}
                 style={{
                   display: "flex",
                   alignItems: "center",
                   gap: "8px",
-                  color: "#FF1493",
+                  color: "#ff1493",
                   fontWeight: 700,
+                  cursor: "pointer",
                 }}
               >
                 <span
@@ -1178,13 +1445,13 @@ export default function Heart3DViewer({
                     width: "12px",
                     height: "12px",
                     borderRadius: "50%",
-                    background: "#FF1493",
+                    background: "#ff1493",
                     border: "2px solid #000000",
                     boxSizing: "border-box",
                     flexShrink: 0,
                   }}
                 />
-                <span>ASD hole</span>
+                <span>ASD hole (Focus)</span>
               </div>
             )}
 
@@ -1192,7 +1459,7 @@ export default function Heart3DViewer({
   )}
 
 
-        {/* FIXED HEART STRUCTURE LEGEND — HTML ONLY, NEVER PART OF heartGroup */}
+        {/* INTERACTIVE HEART STRUCTURE LEGEND */}
         <div
           style={{
             position: "absolute",
@@ -1205,7 +1472,7 @@ export default function Heart3DViewer({
             background: "rgba(5, 8, 18, 0.88)",
             border: "1px solid rgba(255,255,255,0.16)",
             boxShadow: "0 6px 20px rgba(0,0,0,0.30)",
-            pointerEvents: "none",
+            pointerEvents: "auto",
           }}
         >
           <div
@@ -1213,10 +1480,13 @@ export default function Heart3DViewer({
               color: "#ffffff",
               fontSize: "13px",
               fontWeight: 700,
-              marginBottom: "10px",
+              marginBottom: "4px",
             }}
           >
             Heart Structures
+          </div>
+          <div style={{ color: "#98a2b3", fontSize: "10px", marginBottom: "8px" }}>
+            Click to show / hide chambers
           </div>
 
           <div
@@ -1227,40 +1497,52 @@ export default function Heart3DViewer({
               rowGap: "8px",
             }}
           >
-            {Object.entries(STRUCTURE_COLORS).map(([name, color]) => (
-              <div
-                key={name}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: "7px",
-                  minWidth: 0,
-                }}
-              >
-                <span
+            {Object.entries(STRUCTURE_COLORS).map(([name, color]) => {
+              const hidden = Boolean(hiddenStructures[name]);
+              return (
+                <div
+                  key={name}
+                  onClick={() =>
+                    setHiddenStructures((prev) => ({
+                      ...prev,
+                      [name]: !prev[name],
+                    }))
+                  }
                   style={{
-                    width: "9px",
-                    height: "9px",
-                    borderRadius: "50%",
-                    background: `#${color.toString(16).padStart(6, "0")}`,
-                    flexShrink: 0,
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "7px",
+                    minWidth: 0,
+                    cursor: "pointer",
+                    opacity: hidden ? 0.35 : 1,
+                    textDecoration: hidden ? "line-through" : "none",
                   }}
-                />
-                <span
-                  style={{
-                    color: "#e8eaf0",
-                    fontSize: "11px",
-                    lineHeight: 1.2,
-                    whiteSpace: "nowrap",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                  }}
-                  title={name}
                 >
-                  {name}
-                </span>
-              </div>
-            ))}
+                  <span
+                    style={{
+                      width: "9px",
+                      height: "9px",
+                      borderRadius: "50%",
+                      background: `#${color.toString(16).padStart(6, "0")}`,
+                      flexShrink: 0,
+                    }}
+                  />
+                  <span
+                    style={{
+                      color: "#e8eaf0",
+                      fontSize: "11px",
+                      lineHeight: 1.2,
+                      whiteSpace: "nowrap",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                    }}
+                    title={`${name} (Click to toggle)`}
+                  >
+                    {name}
+                  </span>
+                </div>
+              );
+            })}
           </div>
         </div>
 
