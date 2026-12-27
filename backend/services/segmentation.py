@@ -3,8 +3,6 @@ import sys
 
 import nibabel as nib
 import numpy as np
-import torch
-import torch.nn.functional as F
 
 
 # ============================================================
@@ -17,7 +15,11 @@ BACKEND_DIR = os.path.dirname(CURRENT_DIR)
 if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
-from model.unet import UNet
+
+def _get_torch():
+    import torch
+    import torch.nn.functional as F
+    return torch, F
 
 
 PROJECT_ROOT = os.path.dirname(BACKEND_DIR)
@@ -44,9 +46,10 @@ MODEL_PATH = os.path.join(
 IMAGE_SIZE = (256, 256)
 NUM_CLASSES = 9
 
-DEVICE = torch.device(
-    "cuda" if torch.cuda.is_available() else "cpu"
-)
+
+def _get_device():
+    torch, _ = _get_torch()
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 # ============================================================
@@ -57,6 +60,9 @@ def load_model():
     """
     Load the trained HVSMR U-Net.
     """
+    torch, _ = _get_torch()
+    from model.unet import UNet
+    device = _get_device()
 
     if not os.path.exists(MODEL_PATH):
         raise FileNotFoundError(
@@ -70,7 +76,7 @@ def load_model():
 
     checkpoint = torch.load(
         MODEL_PATH,
-        map_location=DEVICE
+        map_location=device
     )
 
     # --------------------------------------------------------
@@ -107,7 +113,7 @@ def load_model():
         strict=True
     )
 
-    model.to(DEVICE)
+    model.to(device)
     model.eval()
 
     return model
@@ -145,7 +151,7 @@ def prepare_slice(image):
     Normalize and resize an MRI slice exactly according
     to the training pipeline.
     """
-
+    torch, F = _get_torch()
     image = normalize_slice(image)
 
     tensor = torch.from_numpy(
@@ -170,10 +176,11 @@ def predict_slice(model, image):
     """
     Segment one MRI slice.
     """
-
+    torch, _ = _get_torch()
+    device = _get_device()
     input_tensor = prepare_slice(image)
 
-    input_tensor = input_tensor.to(DEVICE)
+    input_tensor = input_tensor.to(device)
 
     with torch.no_grad():
 
@@ -302,6 +309,7 @@ def predict_volume(
     # --------------------------------------------------------
     if not found_seg:
         if os.path.exists(MODEL_PATH):
+            torch, F = _get_torch()
             print(f"Running U-Net deep learning model from: {MODEL_PATH}")
             model = load_model()
             prediction_volume = np.zeros(original_shape, dtype=np.int16)

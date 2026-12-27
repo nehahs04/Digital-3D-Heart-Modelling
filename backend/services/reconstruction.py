@@ -1,4 +1,5 @@
 import os
+import gc
 import json
 import warnings
 
@@ -83,26 +84,32 @@ def _component_sizes(mask):
     return component_map, sizes[1:]
 
 
+def _tight_bbox(mask, pad=5):
+    coords = np.argwhere(mask)
+    if coords.size == 0:
+        return None
+    mins = np.maximum(coords.min(axis=0) - pad, 0)
+    maxs = np.minimum(coords.max(axis=0) + pad + 1, mask.shape)
+    return tuple(slice(int(lo), int(hi)) for lo, hi in zip(mins, maxs)), mins
+
+
 def _keep_relevant_components(mask, label):
     """
     Remove tiny isolated fragments while preserving nearby components.
-
-    Strategy:
-      1. Apply a very small closing to repair 1-voxel gaps.
-      2. Find connected components.
-      3. Keep the dominant component.
-      4. Keep reasonably large secondary components.
-      5. Keep components that are spatially close to the dominant
-         component.
-      6. Perform one final conservative closing.
-
-    This is intentionally less aggressive for vessels.
+    Operates on a tight padded bounding box around the mask for high speed
+    and minimal memory consumption.
     """
 
     if not np.any(mask):
         return mask.astype(bool)
 
-    original_voxels = int(mask.sum())
+    bbox_info = _tight_bbox(mask, pad=6)
+    if bbox_info is None:
+        return mask.astype(bool)
+
+    slices, _ = bbox_info
+    sub = mask[slices]
+    original_voxels = int(sub.sum())
 
     # --------------------------------------------------------
     # Step 1: very small closing
@@ -110,14 +117,14 @@ def _keep_relevant_components(mask, label):
     kernel = _make_structure_kernel()
 
     repaired = ndimage.binary_closing(
-        mask,
+        sub,
         structure=kernel,
         iterations=1
     )
 
     # Never allow cleanup to create a structure from nothing.
     if not np.any(repaired):
-        repaired = mask.copy()
+        repaired = sub.copy()
 
     # --------------------------------------------------------
     # Step 2: fill enclosed holes
@@ -130,19 +137,15 @@ def _keep_relevant_components(mask, label):
     component_map, sizes = _component_sizes(repaired)
 
     if len(sizes) <= 1:
-        return repaired.astype(bool)
+        out = np.zeros_like(mask, dtype=bool)
+        out[slices] = repaired.astype(bool)
+        return out
 
     order = np.argsort(sizes)[::-1]
 
     largest_id = int(order[0] + 1)
     largest_size = int(sizes[order[0]])
 
-    # --------------------------------------------------------
-    # Different thresholds for chambers and vessels.
-    #
-    # Vessels are thinner and naturally more fragmented, so
-    # their secondary components are treated more carefully.
-    # --------------------------------------------------------
     if label in CHAMBER_LABELS:
         relative_secondary_threshold = 0.035
         proximity_iterations = 3
@@ -152,12 +155,6 @@ def _keep_relevant_components(mask, label):
         proximity_iterations = 4
         minimum_voxels = 15
 
-    # --------------------------------------------------------
-    # Step 4: region around dominant component.
-    #
-    # Components touching this region are considered potentially
-    # related rather than immediately discarded.
-    # --------------------------------------------------------
     largest_component = component_map == largest_id
 
     nearby_region = ndimage.binary_dilation(
@@ -172,30 +169,20 @@ def _keep_relevant_components(mask, label):
         component_id = int(component_index + 1)
         component_size = int(sizes[component_index])
 
-        # Remove extremely tiny fragments.
         if component_size < minimum_voxels:
             continue
 
-        # Keep a component if it is reasonably large.
         if component_size >= largest_size * relative_secondary_threshold:
             keep_ids.add(component_id)
             continue
 
-        # Keep small components if they are directly near the main
-        # anatomical component. This helps repair slice-to-slice gaps.
         component_mask = component_map == component_id
 
         if np.any(component_mask & nearby_region):
             keep_ids.add(component_id)
 
-    # --------------------------------------------------------
-    # Build cleaned structure
-    # --------------------------------------------------------
     cleaned = np.isin(component_map, list(keep_ids))
 
-    # --------------------------------------------------------
-    # Step 5: final conservative closing
-    # --------------------------------------------------------
     cleaned = ndimage.binary_closing(
         cleaned,
         structure=kernel,
@@ -204,15 +191,14 @@ def _keep_relevant_components(mask, label):
 
     cleaned = ndimage.binary_fill_holes(cleaned)
 
-    # Safety check:
-    # If cleanup somehow removed almost everything, fall back
-    # to the original prediction rather than destroying anatomy.
     cleaned_voxels = int(cleaned.sum())
 
     if cleaned_voxels < max(10, int(original_voxels * 0.25)):
         return mask.astype(bool)
 
-    return cleaned.astype(bool)
+    out = np.zeros_like(mask, dtype=bool)
+    out[slices] = cleaned.astype(bool)
+    return out
 
 
 def refine_segmentation(prediction):
@@ -404,16 +390,21 @@ def _smooth_mesh(mesh, structure_name):
 
 def _create_mesh(mask, spacing, structure_name):
     """
-    Convert a binary structure volume into a surface mesh.
+    Convert a binary structure volume into a surface mesh using a tight
+    bounding-box crop for fast execution and low peak memory.
     """
 
-    if not np.any(mask):
+    bbox_info = _tight_bbox(mask, pad=2)
+    if bbox_info is None:
         return None
+
+    slices, offset_voxels = bbox_info
+    sub_mask = mask[slices]
 
     # Marching cubes needs at least a small amount of surrounding
     # background. The padding prevents edge-cut surfaces.
     padded = np.pad(
-        mask.astype(np.uint8),
+        sub_mask.astype(np.uint8),
         pad_width=1,
         mode="constant",
         constant_values=0
@@ -431,9 +422,8 @@ def _create_mesh(mask, spacing, structure_name):
         )
         return None
 
-    # Because of the one-voxel padding, shift coordinates back
-    # by one voxel in physical units.
-    vertices -= spacing
+    # Shift back from 1-voxel pad and add bounding-box origin in physical units
+    vertices = vertices - spacing + (offset_voxels.astype(float) * spacing)
 
     mesh = trimesh.Trimesh(
         vertices=vertices,
@@ -590,36 +580,44 @@ def reconstruct_3d(
 
         try:
             mesh.export(stl_path)
-            mesh.export(ply_path)
+            if os.environ.get("EXPORT_PLY", "0") == "1":
+                mesh.export(ply_path)
         except Exception as exc:
             print("Mesh export failed:", exc)
+            del mesh, mask
+            gc.collect()
             continue
 
         individual_models.append({
             "label": int(label),
             "name": structure_name,
             "stl": stl_path,
-            "ply": ply_path,
+            "ply": ply_path if os.environ.get("EXPORT_PLY", "0") == "1" else None,
             "vertices": int(len(mesh.vertices)),
             "faces": int(len(mesh.faces)),
             "watertight": is_watertight,
             "voxel_count": voxel_count,
         })
 
-        all_meshes.append(mesh)
+        if os.environ.get("EXPORT_COMBINED", "0") == "1":
+            all_meshes.append(mesh)
+        else:
+            del mesh
+
+        del mask
+        gc.collect()
 
         print("STL:", stl_path)
-        print("PLY:", ply_path)
 
     # --------------------------------------------------------
-    # Combined heart surface
+    # Combined heart surface (optional to save memory in cloud runtime)
     # --------------------------------------------------------
     combined_model = {
         "stl": None,
         "ply": None
     }
 
-    if all_meshes:
+    if all_meshes and os.environ.get("EXPORT_COMBINED", "0") == "1":
 
         print("\n" + "=" * 60)
         print("GENERATING COMBINED HEART")
@@ -657,6 +655,9 @@ def reconstruct_3d(
 
         except Exception as exc:
             print("Combined mesh generation failed:", exc)
+        finally:
+            all_meshes.clear()
+            gc.collect()
 
     # --------------------------------------------------------
     # Reconstruction result

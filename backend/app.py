@@ -1,12 +1,15 @@
 import sys
 import os
+import asyncio
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 import json
 import shutil
 import uuid
 import re
 import traceback
+
+from fastapi.concurrency import run_in_threadpool
 
 BACKEND_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = BACKEND_DIR.parent
@@ -470,6 +473,10 @@ def find_existing_patient_output(
 
 class PatientSelectionRequest(BaseModel):
     patient_id: str
+    force: Optional[bool] = False
+
+
+ANALYSIS_LOCK = asyncio.Lock()
 
 
 def normalize_dataset_patient_id(patient_id: str) -> str:
@@ -665,28 +672,34 @@ async def analyze_selected_patient(
     cached_result_file = patient_dir / "result.json"
     cached_models = collect_patient_models(patient_id)
 
+    if not request.force and cached_result_file.is_file() and len(cached_models) > 0:
+        try:
+            with cached_result_file.open("r", encoding="utf-8") as f:
+                cached = json.load(f)
+            expected_count = int(cached.get("3d_reconstruction", {}).get("model_count", 0))
+            if expected_count > 0 and len(cached_models) >= expected_count:
+                cached["patient_id"] = patient_id
+                enrich_septal_defect_geometry(patient_id, cached)
+                if "3d_reconstruction" not in cached:
+                    cached["3d_reconstruction"] = {}
+                cached["3d_reconstruction"]["individual_models"] = cached_models
+                cached["3d_reconstruction"]["model_count"] = len(cached_models)
+                cached["api"] = {
+                    "patient_id": patient_id,
+                    "result_url": f"/result/{patient_id}",
+                    "segmentation_url": f"/segmentation/{patient_id}",
+                    "models_url": f"/models/{patient_id}",
+                }
+                return cached
+        except Exception as exc:
+            print(f"Cache read fallback for {patient_id}: {exc}")
+
     try:
         input_path = find_dataset_mri(patient_id)
     except Exception:
         input_path = None
 
     if input_path is None:
-        if cached_result_file.is_file() and cached_models:
-            with cached_result_file.open("r", encoding="utf-8") as f:
-                result = json.load(f)
-            result["patient_id"] = patient_id
-            enrich_septal_defect_geometry(patient_id, result)
-            if "3d_reconstruction" not in result:
-                result["3d_reconstruction"] = {}
-            result["3d_reconstruction"]["individual_models"] = cached_models
-            result["3d_reconstruction"]["model_count"] = len(cached_models)
-            result["api"] = {
-                "patient_id": patient_id,
-                "result_url": f"/result/{patient_id}",
-                "segmentation_url": f"/segmentation/{patient_id}",
-                "models_url": f"/models/{patient_id}",
-            }
-            return result
         raise HTTPException(
             status_code=404,
             detail=f"MRI volume for {patient_id} was not found in {HVSMR_DATASET_DIR}.",
@@ -701,10 +714,12 @@ async def analyze_selected_patient(
     print("=" * 70)
 
     try:
-        result = analyze_patient(
-            str(input_path),
-            patient_id=patient_id,
-        )
+        async with ANALYSIS_LOCK:
+            result = await run_in_threadpool(
+                analyze_patient,
+                str(input_path),
+                patient_id=patient_id,
+            )
     except Exception as exc:
         print()
         print("Dataset patient analysis failed:")
@@ -939,10 +954,12 @@ async def analyze_mri(
             except Exception:
                 pass
 
-        result = analyze_patient(
-            str(pipeline_input),
-            patient_id=patient_id
-        )
+        async with ANALYSIS_LOCK:
+            result = await run_in_threadpool(
+                analyze_patient,
+                str(pipeline_input),
+                patient_id=patient_id,
+            )
 
     except Exception as exc:
 
@@ -1239,10 +1256,12 @@ async def analyze_images(
         )
 
     try:
-        result = analyze_patient(
-            str(nii_path),
-            patient_id=patient_id
-        )
+        async with ANALYSIS_LOCK:
+            result = await run_in_threadpool(
+                analyze_patient,
+                str(nii_path),
+                patient_id=patient_id,
+            )
     except Exception as exc:
         traceback.print_exc()
         raise HTTPException(
