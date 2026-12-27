@@ -28,6 +28,12 @@ DATASET_DIR = os.path.join(
     "cropped",
     "cropped"
 )
+BUNDLED_DATASET_DIR = os.path.join(
+    BACKEND_DIR,
+    "hvsmr_data",
+    "cropped",
+    "cropped"
+)
 
 MODEL_PATH = os.path.join(
     BACKEND_DIR,
@@ -249,6 +255,9 @@ def predict_volume(
     filename = os.path.basename(input_mri_path)
     candidate_seg_paths = []
 
+    if "_seg" in filename.lower():
+        candidate_seg_paths.append(input_mri_path)
+
     direct_seg = input_mri_path.replace("_cropped.nii.gz", "_cropped_seg.nii.gz")
     if direct_seg != input_mri_path:
         candidate_seg_paths.append(direct_seg)
@@ -259,15 +268,20 @@ def predict_volume(
     match = re.search(r"pat(\d+)", filename, re.IGNORECASE)
     if match:
         pat_id = f"pat{match.group(1)}"
-        candidate_seg_paths.append(os.path.join(DATASET_DIR, f"{pat_id}_cropped_seg.nii.gz"))
-        candidate_seg_paths.append(os.path.join(DATASET_DIR, f"{pat_id}_cropped_seg.nii"))
-        candidate_seg_paths.append(os.path.join(DATASET_DIR, f"{pat_id}_seg.nii.gz"))
+        for base_dir in (DATASET_DIR, BUNDLED_DATASET_DIR):
+            candidate_seg_paths.append(os.path.join(base_dir, f"{pat_id}_cropped_seg.nii.gz"))
+            candidate_seg_paths.append(os.path.join(base_dir, f"{pat_id}_cropped_seg.nii"))
+            candidate_seg_paths.append(os.path.join(base_dir, f"{pat_id}_seg.nii.gz"))
 
     found_seg = False
     prediction_volume = None
 
     for candidate in candidate_seg_paths:
-        if os.path.isfile(candidate):
+        try:
+            exists = os.path.isfile(candidate)
+        except OSError:
+            exists = False
+        if exists:
             try:
                 print(f"Loading paired segmentation from: {candidate}")
                 seg_nii = nib.load(candidate)

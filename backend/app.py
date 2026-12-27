@@ -60,6 +60,12 @@ HVSMR_DATASET_DIR = (
     / "cropped"
     / "cropped"
 )
+BUNDLED_HVSMR_DIR = (
+    BACKEND_DIR
+    / "hvsmr_data"
+    / "cropped"
+    / "cropped"
+)
 
 UPLOADS_DIR.mkdir(
     parents=True,
@@ -493,72 +499,74 @@ def normalize_dataset_patient_id(patient_id: str) -> str:
 
 
 def find_dataset_mri(patient_id: str) -> Path:
-    """Find the MRI volume for the selected HVSMR patient."""
+    """Find the MRI or bundled volume for the selected HVSMR patient."""
     patient_id = normalize_dataset_patient_id(patient_id)
-
-    if not HVSMR_DATASET_DIR.exists():
-        raise HTTPException(
-            status_code=500,
-            detail=(
-                "HVSMR dataset directory was not found: "
-                f"{HVSMR_DATASET_DIR}"
-            ),
-        )
 
     preferred_names = [
         f"{patient_id}_cropped.nii.gz",
         f"{patient_id}_cropped.nii",
         f"{patient_id}.nii.gz",
         f"{patient_id}.nii",
+        f"{patient_id}_cropped_seg.nii.gz",
+        f"{patient_id}_cropped_seg.nii",
     ]
 
     preferred_lower = {name.lower() for name in preferred_names}
 
-    for name in preferred_names:
-        candidate = HVSMR_DATASET_DIR / name
-        if candidate.is_file():
-            return candidate
+    for dataset_root in (HVSMR_DATASET_DIR, BUNDLED_HVSMR_DIR):
+        try:
+            if not dataset_root.exists():
+                continue
 
-    for candidate in sorted(HVSMR_DATASET_DIR.rglob("*")):
-        if (
-            candidate.is_file()
-            and candidate.name.lower() in preferred_lower
-        ):
-            return candidate
+            for name in preferred_names:
+                candidate = dataset_root / name
+                if candidate.is_file():
+                    return candidate
+
+            for candidate in sorted(dataset_root.rglob("*")):
+                if (
+                    candidate.is_file()
+                    and candidate.name.lower() in preferred_lower
+                ):
+                    return candidate
+        except Exception as exc:
+            print(f"Skipping dataset root {dataset_root}: {exc}")
 
     raise HTTPException(
         status_code=404,
         detail=(
             f"MRI volume for {patient_id} was not found in "
-            f"{HVSMR_DATASET_DIR}."
+            f"{HVSMR_DATASET_DIR} or {BUNDLED_HVSMR_DIR}."
         ),
     )
 
 
 def list_dataset_patients():
     """
-    Discover patients from the dataset itself, with fallback to pre-analyzed
-    patient directories in backend/outputs.
+    Discover patients from the dataset itself, with fallback to bundled
+    HVSMR volumes and pre-analyzed patient directories in backend/outputs.
     """
     patient_ids = set()
 
-    try:
-        if HVSMR_DATASET_DIR.exists():
-            for path in HVSMR_DATASET_DIR.rglob("*.nii*"):
-                name = path.name.lower()
+    for dataset_root in (HVSMR_DATASET_DIR, BUNDLED_HVSMR_DIR):
+        try:
+            if dataset_root.exists():
+                for path in dataset_root.rglob("*.nii*"):
+                    name = path.name.lower()
 
-                # Only use MRI volumes, not segmentation files.
-                if not (
-                    name.endswith("_cropped.nii.gz")
-                    or name.endswith("_cropped.nii")
-                ):
-                    continue
+                    if not (
+                        name.endswith("_cropped.nii.gz")
+                        or name.endswith("_cropped.nii")
+                        or name.endswith("_cropped_seg.nii.gz")
+                        or name.endswith("_cropped_seg.nii")
+                    ):
+                        continue
 
-                patient_id = extract_dataset_patient_id(path.name)
-                if patient_id:
-                    patient_ids.add(patient_id)
-    except Exception as exc:
-        print(f"Dataset directory discovery skipped: {exc}")
+                    patient_id = extract_dataset_patient_id(path.name)
+                    if patient_id:
+                        patient_ids.add(patient_id)
+        except Exception as exc:
+            print(f"Dataset directory discovery skipped ({dataset_root}): {exc}")
 
     try:
         if OUTPUTS_DIR.exists():

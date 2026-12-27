@@ -79,12 +79,21 @@ REFERENCE_FILE = os.path.join(
     "reference_cohort.csv"
 )
 
-CLINICAL_FILE = os.path.join(
+_EXTERNAL_CLINICAL = os.path.join(
     PROJECT_ROOT,
     "dataset",
     "HVSMR",
     "hvsmr_clinical.csv"
 )
+_BUNDLED_CLINICAL = os.path.join(
+    BACKEND_DIR,
+    "hvsmr_data",
+    "hvsmr_clinical.csv"
+)
+try:
+    CLINICAL_FILE = _EXTERNAL_CLINICAL if os.path.exists(_EXTERNAL_CLINICAL) else _BUNDLED_CLINICAL
+except OSError:
+    CLINICAL_FILE = _BUNDLED_CLINICAL
 
 OUTPUT_DIR = os.path.join(
     BACKEND_DIR,

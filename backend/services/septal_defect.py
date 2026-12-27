@@ -14,12 +14,21 @@ CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 BACKEND_DIR = os.path.dirname(CURRENT_DIR)
 PROJECT_ROOT = os.path.dirname(BACKEND_DIR)
 
-CLINICAL_FILE = os.path.join(
+_EXTERNAL_CLINICAL = os.path.join(
     PROJECT_ROOT,
     "dataset",
     "HVSMR",
     "hvsmr_clinical.csv"
 )
+_BUNDLED_CLINICAL = os.path.join(
+    BACKEND_DIR,
+    "hvsmr_data",
+    "hvsmr_clinical.csv"
+)
+try:
+    CLINICAL_FILE = _EXTERNAL_CLINICAL if os.path.exists(_EXTERNAL_CLINICAL) else _BUNDLED_CLINICAL
+except OSError:
+    CLINICAL_FILE = _BUNDLED_CLINICAL
 
 REFERENCE_FILE = os.path.join(
     BACKEND_DIR,
