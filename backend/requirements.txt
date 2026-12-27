@@ -6,6 +6,7 @@ scipy
 nibabel
 torch
 scikit-image
+pillow
 trimesh
 pyglet<2
 scikit-learn

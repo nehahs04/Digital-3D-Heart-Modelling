@@ -26,9 +26,10 @@ RUN pip install --no-cache-dir -r /app/backend/requirements.txt
 COPY backend/ /app/backend/
 COPY --from=frontend-builder /app/website/dist /app/website/dist
 
-# Ensure required runtime directories exist and are writable (for non-root hosts like HF Spaces)
+# Ensure required runtime directories exist, pre-train native sklearn models, and set writable permissions
 RUN mkdir -p /app/backend/uploads /app/backend/outputs /app/dataset/HVSMR/cropped/cropped \
-    && chmod -R 777 /app/backend/uploads /app/backend/outputs /app/dataset
+    && python -c "from backend.services.septal_defect import train_models; train_models()" \
+    && chmod -R 777 /app/backend/uploads /app/backend/outputs /app/backend/model /app/dataset
 
 ENV PYTHONUNBUFFERED=1
 ENV PORT=7860

@@ -611,44 +611,34 @@ def train_models():
 # LOAD MODELS
 # ============================================================
 
+_CACHED_MODELS = None
+
+
 def load_models():
+    global _CACHED_MODELS
 
-    if not os.path.exists(
-        VSD_MODEL_FILE
-    ):
+    if _CACHED_MODELS is not None:
+        return _CACHED_MODELS
 
-        raise FileNotFoundError(
-            f"VSD model not found: "
-            f"{VSD_MODEL_FILE}"
-        )
+    os.makedirs(MODEL_DIR, exist_ok=True)
 
-    if not os.path.exists(
-        ASD_MODEL_FILE
-    ):
+    if os.path.exists(VSD_MODEL_FILE) and os.path.exists(ASD_MODEL_FILE):
+        try:
+            with open(VSD_MODEL_FILE, "rb") as file:
+                vsd_model = pickle.load(file)
+            with open(ASD_MODEL_FILE, "rb") as file:
+                asd_model = pickle.load(file)
+            # Smoke-test predict_proba in case unpickled Cython Tree state mismatches runtime sklearn
+            dummy = np.zeros((1, len(FEATURES)), dtype=np.float32)
+            vsd_model.predict_proba(dummy)
+            asd_model.predict_proba(dummy)
+            _CACHED_MODELS = (vsd_model, asd_model)
+            return _CACHED_MODELS
+        except Exception as exc:
+            print(f"Pretrained septal defect pickle incompatible with runtime scikit-learn ({exc}); retraining from cohort data...")
 
-        raise FileNotFoundError(
-            f"ASD model not found: "
-            f"{ASD_MODEL_FILE}"
-        )
-
-    with open(
-        VSD_MODEL_FILE,
-        "rb"
-    ) as file:
-
-        vsd_model = pickle.load(file)
-
-    with open(
-        ASD_MODEL_FILE,
-        "rb"
-    ) as file:
-
-        asd_model = pickle.load(file)
-
-    return (
-        vsd_model,
-        asd_model
-    )
+    _CACHED_MODELS = train_models()
+    return _CACHED_MODELS
 
 
 # ============================================================
